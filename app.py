@@ -1,11 +1,9 @@
 """云端启动器。
 
-仓库只放这个文件：启动时把打包好的代码下载下来、解到临时目录，再跑真正的界面。
-之所以不逐文件提交，是因为这套系统十几个模块互相引用，分开拷容易版本不同步；
-打包成一份，云端跑的就和本地验证过的完全一致。
+仓库只放这一个文件：启动时把打包好的代码下载下来、解到临时目录，再跑真正的界面。
+十几个模块互相引用，逐文件提交容易版本不同步，打包成一份能保证云端跑的就是本地验证过的那份。
 
-代码包地址失效时，页面会直接报错，不会假装跑起来。
-换地址只需改下面这一行，同时把新包重新发布。
+代码包地址失效时页面会直接报错，不会假装跑起来。换包只需改 BUNDLE_URL 和 BUNDLE_VERSION。
 """
 import io
 import pathlib
@@ -15,7 +13,8 @@ import tempfile
 import urllib.request
 import zipfile
 
-BUNDLE_URL = "https://aka.doubaocdn.com/s/VhHVJL1mtm"
+BUNDLE_URL = "https://aka.doubaocdn.com/s/SfAoq26j7D"
+BUNDLE_VERSION = "v2-20261210"
 TARGET = pathlib.Path(tempfile.gettempdir()) / "habitat_agent_code"
 MARKER = TARGET / ".stamp"
 
@@ -27,8 +26,9 @@ def fetch_bundle(timeout: int = 90) -> bytes:
 
 
 def unpack() -> pathlib.Path:
-    """解到临时目录；已有完整解包就直接用，避免每次重跑都重新下载。"""
-    if MARKER.exists() and (TARGET / "app.py").exists():
+    """标记文件里存版本号：版本不一致就重新解包，防止云端拿到上一次的旧代码。"""
+    if MARKER.exists() and MARKER.read_text(encoding="utf-8").strip() == BUNDLE_VERSION \
+            and (TARGET / "app.py").exists():
         return TARGET
     TARGET.mkdir(parents=True, exist_ok=True)
     data = fetch_bundle()
@@ -37,7 +37,7 @@ def unpack() -> pathlib.Path:
         if "app.py" not in names or "ontology.yaml" not in names:
             raise RuntimeError("代码包内容不对，缺少 app.py 或 ontology.yaml")
         z.extractall(TARGET)
-    MARKER.write_text("ok", encoding="utf-8")
+    MARKER.write_text(BUNDLE_VERSION, encoding="utf-8")
     return TARGET
 
 
@@ -47,7 +47,7 @@ except Exception as exc:  # noqa: BLE001
     import streamlit as st
 
     st.error(f"代码包下载失败：{exc}")
-    st.caption("代码包地址是临时的。若已失效，请把仓库里的源码改为直接提交，或重新发布代码包后修改 app.py 里的 BUNDLE_URL。")
+    st.caption("代码包放在临时地址上。若已失效，请把源码直接提交进仓库，或重新发布代码包后改 BUNDLE_URL。")
     st.stop()
 
 if str(code_dir) not in sys.path:

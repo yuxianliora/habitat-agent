@@ -14,13 +14,14 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 import streamlit as st
+import streamlit.components.v1 as components
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:  # 保证任何工作目录下都能 import 到 habitat_agent
     sys.path.insert(0, str(ROOT))
 
 from habitat_agent import config
-from habitat_agent.knowledge_graph import case_graph, ontology_graph
+from habitat_agent.graph_view import GraphStore, case_subgraph, neighborhood, render
 from habitat_agent.nlu import merge_patch, parse_question
 from habitat_agent.run_assessment import assess
 
@@ -71,6 +72,23 @@ def _rules() -> Dict[str, Any]:
 @st.cache_resource
 def _driver():
     return config.neo4j_driver()
+
+
+@st.cache_resource
+def _store() -> GraphStore | None:
+    """把导出的实体关系读进内存，供图谱视图使用。"""
+    if not config.LOCAL_GRAPH_DB.exists():
+        return None
+    try:
+        return GraphStore(config.LOCAL_GRAPH_DB)
+    except Exception:
+        return None
+
+
+_LEGEND = (
+    "节点：蓝＝你输入的斑块 · 橙＝退化类型 · 深绿＝物种 · 红＝威胁因素 · "
+    "绿＝推荐措施 · 橙框＝需核实措施 · 其他颜色＝措施在图谱里真正作用/影响的对象（按本体类别上色）"
+)
 
 
 @st.cache_resource
@@ -283,10 +301,27 @@ def main() -> None:
             "6. **查认知陷阱**：T1 低质量误判 / T2 高海拔无效投入 / T3 低于适宜带 / T4 无病勿修"
         )
 
-    with st.expander("🕸 本体结构：这套图谱里有哪些概念、靠什么关系相连"):
-        onto_dot, onto_notes = ontology_graph()
-        st.graphviz_chart(onto_dot, use_container_width=True)
-        st.markdown("\n".join(f"- {x}" for x in onto_notes))
+    with st.expander("🕸 图谱浏览器：选一个实体，看它在图谱里连着什么"):
+        store = _store()
+        if store is None:
+            st.caption("证据库未加载，图谱视图不可用（纯规则模式）")
+        else:
+            key_nodes = store.top_nodes(k=16)
+            opts = ["海南长臂猿"] + [n for n, _, _ in key_nodes if n != "海南长臂猿"]
+            display = [f"{n}（{store.type_of.get(n, '未知')} · {store.degree(n)} 条）" for n in opts]
+            picked = st.selectbox("中心实体（括号里是它的本体类别和关系条数）", display, index=0)
+            center = opts[display.index(picked)]
+            typed = st.text_input("也可以直接输入实体名，例如：霸王岭地区、绳索树冠廊道、盗猎", "")
+            if typed.strip():
+                if typed.strip() in store.type_of:
+                    center = typed.strip()
+                else:
+                    st.caption(f"图谱里没有「{typed.strip()}」，下面显示的是「{center}」")
+            depth = st.radio("展开几跳（越大节点越多，3 跳约 90 个节点）", [1, 2, 3], index=2, horizontal=True)
+            cap, branch = {1: (40, 8), 2: (60, 7), 3: (95, 5)}[depth]
+            data = neighborhood(store, center, depth=depth, cap=cap, branch=branch)
+            components.html(render(data, height=520), height=540)
+            st.caption(f"当前 {len(data['nodes'])} 个节点、{len(data['edges'])} 条关系（按权重取最相关邻居）。{_LEGEND}")
 
     text = st.chat_input("说一片林子的情况，例如：海拔 650 米的次生林，连通性 0.4，郁闭度 0.35…")
     if not text and st.session_state.get("draft"):
@@ -298,15 +333,21 @@ def main() -> None:
         with st.chat_message(item["role"]):
             st.markdown(item["text"])
             if item.get("result"):
-                dot, rel = case_graph(item["result"])
+                store = _store()
                 st.markdown("**🕸 本次诊断的知识图谱**")
-                st.caption(
-                    "蓝＝你输入的斑块（病例）· 橙＝诊断出的退化类型 · 红＝威胁因素 · "
-                    "绿＝可做的措施 · 橙框＝需先现场核实的措施 · 灰＝措施在图谱里作用的对象"
-                )
-                st.graphviz_chart(dot, use_container_width=True)
-                with st.expander(f"关系明细（{len(rel)} 条，可对着图逐条讲）"):
-                    st.markdown("\n".join(f"- {x}" for x in rel))
+                if store is None:
+                    st.caption("证据库未加载，无法画图（纯规则模式）")
+                else:
+                    data = case_subgraph(store, item["result"])
+                    st.caption(_LEGEND + "（真实关系均带箭头，虚线＝推断出来的诊断关系）")
+                    components.html(render(data, height=540), height=560)
+                    labels = {n["id"]: n["label"].replace("\n", " ") for n in data["nodes"]}
+                    lines = [
+                        f"{labels.get(e['from'], e['from'])} —{e['label']}→ {labels.get(e['to'], e['to'])}"
+                        for e in data["edges"]
+                    ]
+                    with st.expander(f"关系明细（{len(lines)} 条，可对着图逐条讲）"):
+                        st.markdown("\n".join(f"- {x}" for x in lines))
             if item.get("markdown"):
                 with st.expander("看完整报告（含证据句、逐条条件表、审计信息）"):
                     st.markdown(item["markdown"])

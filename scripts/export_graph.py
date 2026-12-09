@@ -36,6 +36,14 @@ CREATE TABLE IF NOT EXISTS measure_edges (
 );
 CREATE TABLE IF NOT EXISTS measure_names (id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS counts (label TEXT PRIMARY KEY, c INTEGER);
+CREATE TABLE IF NOT EXISTS entity_edges (
+    src TEXT, rel TEXT, dst TEXT,
+    src_type TEXT, dst_type TEXT,
+    weight REAL, source_file TEXT, evidence TEXT,
+    PRIMARY KEY (src, rel, dst)
+);
+CREATE INDEX IF NOT EXISTS idx_entity_edges_src ON entity_edges(src);
+CREATE INDEX IF NOT EXISTS idx_entity_edges_dst ON entity_edges(dst);
 """
 
 
@@ -84,6 +92,17 @@ def main() -> None:
     """, rels=REL_TYPES)
 
     names = run(driver, "MATCH (m:修复措施) RETURN DISTINCT m.id AS id")
+
+    # 全部语义关系（排除实体消歧用的 SIMILAR 噪声边），供知识图谱视图使用
+    all_edges = run(driver, """
+        MATCH (a:__Entity__)-[r]->(b:__Entity__)
+        WHERE type(r) <> 'SIMILAR'
+        RETURN a.id AS src, type(r) AS rel, b.id AS dst,
+               labels(a) AS src_labels, labels(b) AS dst_labels,
+               r.weight AS weight, r.source_file AS source_file,
+               coalesce(r.evidence_text, r.description, '') AS evidence
+    """)
+
     counts = {}
     for label in ("__Entity__", "__Chunk__", "__Document__"):
         rows = run(driver, f"MATCH (n:{label}) RETURN count(n) AS c")
@@ -109,11 +128,23 @@ def main() -> None:
     )
     con.executemany("INSERT OR REPLACE INTO measure_names VALUES (?)", [(n["id"],) for n in names])
     con.executemany("INSERT OR REPLACE INTO counts VALUES (?,?)", list(counts.items()))
+
+    def _labels(x):
+        labs = [l for l in (x or []) if l != "__Entity__"]
+        return labs[0] if labs else "未知"
+
+    con.executemany(
+        "INSERT OR REPLACE INTO entity_edges VALUES (?,?,?,?,?,?,?,?)",
+        [(e["src"], e["rel"], e["dst"], _labels(e.get("src_labels")), _labels(e.get("dst_labels")),
+          e.get("weight") or 0.0, e.get("source_file") or "", (e.get("evidence") or "")[:260])
+         for e in all_edges],
+    )
     con.commit()
     con.close()
 
     print(f"导出完成: {out} ({out.stat().st_size/1024:.1f} KB)")
-    print(f"  威胁关系 {len(threats)} 条 | 措施连边 {len(edges)} 条 | 措施节点 {len(names)} 个 | 计数 {counts}")
+    print(f"  威胁关系 {len(threats)} 条 | 措施连边 {len(edges)} 条 | 措施节点 {len(names)} 个 "
+          f"| 实体间关系 {len(all_edges)} 条 | 计数 {counts}")
 
 
 if __name__ == "__main__":

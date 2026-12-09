@@ -16,6 +16,13 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 
+class _Result(list):
+    """模拟 neo4j Result 的最小行为：可迭代、可下标、支持 .single()。"""
+
+    def single(self):
+        return self[0] if self else None
+
+
 class _Session:
     def __init__(self, db_path: Path):
         self.db_path = db_path
@@ -32,9 +39,9 @@ class _Session:
         return False
 
     # --- 四条查询的分派 ---------------------------------------------------
-    def run(self, query: str, **kw) -> List[Dict[str, Any]]:
+    def run(self, query: str, **kw) -> _Result:
         rows = list(self._con.execute(self._translate(query, kw)))
-        return [dict(r) for r in rows]
+        return _Result(dict(r) for r in rows)
 
     def _translate(self, query: str, kw: Dict[str, Any]) -> str:
         q = " ".join(query.split())
@@ -61,9 +68,9 @@ class _Session:
             quoted = ",".join("'" + str(a).replace("'", "''") + "'" for a in aliases)
             return f"SELECT id FROM measure_names WHERE id IN ({quoted})"
 
-        if "count(n)" in q:
+        if "count(" in q:
             for label in ("__Entity__", "__Chunk__", "__Document__"):
-                if f"n:{label}" in q:
+                if f":{label}" in q:
                     return f"SELECT c FROM counts WHERE label = '{label}'"
             return "SELECT 0 AS c"
 

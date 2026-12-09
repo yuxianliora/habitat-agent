@@ -1,0 +1,16 @@
+{
+  "patch_id": "BW-02",
+  "patch_name": "霸王岭高海拔成熟原生林对照斑块",
+  "elevation_m": 1350,
+  "vegetation_type": "原生林",
+  "area_ha": 30,
+  "connectivity": 0.85,
+  "canopy_closure": 0.85,
+  "food_tree_density_ratio": 0.95,
+  "human_disturbance_per_year": 2,
+  "gibbon_use_intensity": "low",
+  "distance_to_home_range_km": 2.0,
+  "patch_gap_m": 900,
+  "has_residents_or_plantation": false,
+  "notes": "对照案例：林子很好、海拔偏高、猿很少去；任何修复工程都不该在这里动土"
+}

@@ -1,0 +1,22 @@
+{
+  "updated": "2026-12-08",
+  "note": "第 1 道检验的台账：每条文献登记 DOI 核验结果。verified=可入库；doubtful=进复核队列；rejected=不许入库。核验不用大模型，只查 doi.org 与 Crossref。",
+  "items": [
+    {
+      "file": "S16A_He2023_Habitat_restoration_Hainan_gibbon_wiley.md",
+      "title": "Habitat restoration is the greatest challenge for population recovery of Hainan gibbons (Nomascus hainanus)",
+      "doi": "10.1111/1749-4877.12684",
+      "venue": "Integrative Zoology",
+      "year": 2023,
+      "verdict": "verified",
+      "passed": 2,
+      "checks": {
+        "doi_resolvable": "resolved",
+        "metadata_match": "matched",
+        "link_accessible": "blocked"
+      },
+      "note": "DOI 可解析、Crossref 标题年份匹配；出版商页面反爬（403），按规则不判伪造",
+      "checked_at": "2026-12-08"
+    }
+  ]
+}

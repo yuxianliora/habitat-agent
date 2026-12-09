@@ -1,0 +1,18 @@
+# 依赖与本地缓存
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# 密钥：永远不要提交
+.env
+.env.*
+
+# 运行产物
+reports/
+*.log
+
+# 编辑器
+.vscode/
+.idea/
+.DS_Store

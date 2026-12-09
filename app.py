@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:  # 保证任何工作目录下都能 import 到 ha
     sys.path.insert(0, str(ROOT))
 
 from habitat_agent import config
+from habitat_agent.knowledge_graph import case_graph, ontology_graph
 from habitat_agent.nlu import merge_patch, parse_question
 from habitat_agent.run_assessment import assess
 
@@ -282,6 +283,11 @@ def main() -> None:
             "6. **查认知陷阱**：T1 低质量误判 / T2 高海拔无效投入 / T3 低于适宜带 / T4 无病勿修"
         )
 
+    with st.expander("🕸 本体结构：这套图谱里有哪些概念、靠什么关系相连"):
+        onto_dot, onto_notes = ontology_graph()
+        st.graphviz_chart(onto_dot, use_container_width=True)
+        st.markdown("\n".join(f"- {x}" for x in onto_notes))
+
     text = st.chat_input("说一片林子的情况，例如：海拔 650 米的次生林，连通性 0.4，郁闭度 0.35…")
     if not text and st.session_state.get("draft"):
         text = st.session_state.pop("draft")
@@ -291,6 +297,16 @@ def main() -> None:
     for idx, item in enumerate(st.session_state["history"]):
         with st.chat_message(item["role"]):
             st.markdown(item["text"])
+            if item.get("result"):
+                dot, rel = case_graph(item["result"])
+                st.markdown("**🕸 本次诊断的知识图谱**")
+                st.caption(
+                    "蓝＝你输入的斑块（病例）· 橙＝诊断出的退化类型 · 红＝威胁因素 · "
+                    "绿＝可做的措施 · 橙框＝需先现场核实的措施 · 灰＝措施在图谱里作用的对象"
+                )
+                st.graphviz_chart(dot, use_container_width=True)
+                with st.expander(f"关系明细（{len(rel)} 条，可对着图逐条讲）"):
+                    st.markdown("\n".join(f"- {x}" for x in rel))
             if item.get("markdown"):
                 with st.expander("看完整报告（含证据句、逐条条件表、审计信息）"):
                     st.markdown(item["markdown"])

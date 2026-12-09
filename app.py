@@ -13,8 +13,8 @@ import tempfile
 import urllib.request
 import zipfile
 
-BUNDLE_URL = "https://aka.doubaocdn.com/s/SfAoq26j7D"
-BUNDLE_VERSION = "v2-20261210"
+BUNDLE_URL = "https://aka.doubaocdn.com/s/9oy28yYxnC"
+BUNDLE_VERSION = "v3-20261210"
 TARGET = pathlib.Path(tempfile.gettempdir()) / "habitat_agent_code"
 MARKER = TARGET / ".stamp"
 

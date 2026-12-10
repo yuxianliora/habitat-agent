@@ -115,6 +115,65 @@ def is_single_valued(rel: str) -> bool:
     return RELATIONS.get(rel, {}).get("cardinality") == "single"
 
 
+# ------------------------------------------------------------------ 上下位层级
+# 为什么需要这张表：
+# "海南长臂猿 分布于 霸王岭 / 海南热带雨林国家公园 / 白沙" 不是三条互相打架的结论，
+# 而是同一件事在三种行政粒度上的说法。没有层级知识时，单值关系会把它们全标成冲突，
+# 文献一多，冲突队列就被这种假冲突塞满，真冲突反而看不见。
+_HIER = _RAW.get("hierarchy") or {}
+PARENTS: dict[str, list[str]] = {
+    normalize_name(child): [normalize_name(p) for p in (parents or [])]
+    for child, parents in (_HIER.get("parents") or {}).items()
+}
+
+
+def ancestors_of(name: str) -> set[str]:
+    """返回某个实体全部上级（归一化名字），含多级。没有层级信息就返回空集。"""
+    start = normalize_name(name)
+    seen: set[str] = set()
+    stack = [start]
+    while stack:
+        cur = stack.pop()
+        for p in PARENTS.get(cur, []):
+            if p == start or p in seen:
+                continue
+            seen.add(p)
+            stack.append(p)
+    return seen
+
+
+def collapse_by_hierarchy(claims: list[dict]) -> tuple[list[dict], list[tuple[dict, dict]]]:
+    """把一组"同主语、同关系、同宾语类型"的证据按上下位归并。
+
+    返回 (保留的证据, [(被折叠的证据, 折叠到的那条证据)])。
+    被折叠的是上级概念，例如"国家公园"折进"霸王岭"；它的原文引文仍然保留在证据层，
+    入库时作为同一条边的补充证据，不单独再画一条边。
+    """
+    if len(claims) < 2:
+        return list(claims), []
+    folded_to: dict[int, int] = {}      # 下标 -> 折叠目标下标
+    for i, a in enumerate(claims):
+        na = normalize_name(a.get("o_name", ""))
+        for j, b in enumerate(claims):
+            if i == j:
+                continue
+            nb = normalize_name(b.get("o_name", ""))
+            if na != nb and na in ancestors_of(nb):
+                folded_to[i] = j        # a 是 b 的上级，a 折进 b
+                break
+    kept = [c for i, c in enumerate(claims) if i not in folded_to]
+    folded: list[tuple[dict, dict]] = []
+    for i, target in folded_to.items():
+        # 目标自己也可能被折进更细的一级，顺着找到最终保留的那条
+        seen = {i}
+        while target in folded_to and target not in seen:
+            seen.add(target)
+            target = folded_to[target]
+        if target < len(claims) and target not in folded_to:
+            folded.append((claims[i], claims[target]))
+    return kept, folded
+
+
 def triggers_of(rel: str) -> list[str]:
     return RELATIONS.get(rel, {}).get("triggers", [])
 

@@ -114,9 +114,10 @@ def t_pipeline_full():
     doc_id = _prepare(store)
     res = pipeline.run_pipeline([doc_id], run_id="test_run", store=store, llm=llm_mod.get_llm())
     st = store.stats()
-    ok = (st["claim"] > 0 and st["edge"] > 0 and st["claim_conflict"] >= 2)
+    ok = (st["claim"] > 0 and st["edge"] > 0)
     return ok, (f"抽取 {st['claim']} 条证据，强证据 {st['claim_L1']} 条，"
-                f"冲突 {st['claim_conflict']} 条，写入关系边 {st['edge']} 条")
+                f"冲突 {st['claim_conflict']} 条，写入关系边 {st['edge']} 条。"
+                "注：霸王岭与白沙是上下级行政区，按层级归并后不再计为冲突")
 
 
 def t_checkpoint_resume():
@@ -131,15 +132,80 @@ def t_checkpoint_resume():
     return ok, f"首次抽取 {first['summary']}，续跑新增阶段 {len(second['summary'])}，证据数 {before}->{after}，跳过 {len(logs)} 步"
 
 
+def _seed_claim(store, run_id, obj, o_type="Location", conf=1.0, level="L1"):
+    return store.add_claim({
+        "doc_id": _prepare(store), "chunk_id": "C1", "page": 1, "run_id": run_id,
+        "s_name": "海南长臂猿", "s_type": "Species", "rel": "DISTRIBUTED_IN",
+        "o_name": obj, "o_type": o_type,
+        "quote": f"海南长臂猿分布于{obj}。", "confidence": conf,
+        "evidence_level": level, "review_status": "pending"})
+
+
 def t_conflict_blocks_commit():
+    """同级且互不包含的两个地点仍然是冲突，且不许入库。"""
     store = _temp_store()
-    doc_id = _prepare(store)
-    pipeline.run_pipeline([doc_id], run_id="conflict_run", store=store, llm=llm_mod.get_llm())
-    dist = [c for c in store.list_claims() if c["rel"] == "DISTRIBUTED_IN"
-            and c["s_name"] == "海南长臂猿"]
+    run_id = "conflict_run2"
+    _seed_claim(store, run_id, "霸王岭")
+    _seed_claim(store, run_id, "东方")
+    pipeline._stage_conflict({"store": store, "run_id": run_id})
+    pipeline._stage_commit({"store": store, "run_id": run_id})
+    dist = [c for c in store.list_claims() if c["rel"] == "DISTRIBUTED_IN"]
     edges = store.list_edges(rel="DISTRIBUTED_IN", s_name="海南长臂猿")
     ok = (len(dist) == 2 and all(c["review_status"] == "conflict" for c in dist) and not edges)
     return ok, f"两条断言状态：{[c['review_status'] for c in dist]}，知识层边数 {len(edges)}（应为 0）"
+
+
+def t_hierarchy_merges_ancestor():
+    """上下级行政区不再算冲突：只留最细一级，上级证据并进同一条边。"""
+    store = _temp_store()
+    run_id = "hier_run"
+    _seed_claim(store, run_id, "霸王岭")
+    _seed_claim(store, run_id, "海南热带雨林国家公园")
+    _seed_claim(store, run_id, "白沙")
+    pipeline._stage_conflict({"store": store, "run_id": run_id})
+    pipeline._stage_commit({"store": store, "run_id": run_id})
+    edges = store.list_edges(rel="DISTRIBUTED_IN", s_name="海南长臂猿")
+    st = store.stats()
+    ok = (len(edges) == 1 and edges[0]["o_name"] == "霸王岭"
+          and len(edges[0]["claim_ids"]) == 3 and st["claim_conflict"] == 0)
+    return ok, (f"关系边 {len(edges)} 条，宾语 {[e['o_name'] for e in edges]}，"
+                f"边上证据 {len(edges[0]['claim_ids']) if edges else 0} 条，冲突 {st['claim_conflict']} 条")
+
+
+def t_conflict_respects_dimension():
+    """行政区与生境类型是两个维度，不互相判冲突。"""
+    store = _temp_store()
+    run_id = "dim_run"
+    _seed_claim(store, run_id, "霸王岭")
+    _seed_claim(store, run_id, "山地雨林", o_type="HabitatPatch", conf=0.55, level="L2")
+    pipeline._stage_conflict({"store": store, "run_id": run_id})
+    st = store.stats()
+    return st["claim_conflict"] == 0, f"跨维度取值，冲突数 {st['claim_conflict']}（应为 0）"
+
+
+def t_english_weak_words():
+    """英文弱化表述必须被识别，且只按整词匹配。
+
+    这里用固定返回 entail 的判别器，只考弱化词这一条规则。
+    mock 的蕴含判别按字面词匹配，看不懂"中文断言 vs 英文原文"，
+    让它参与会把规则分混在一起，测不出弱化词到底有没有生效。
+    """
+    class _Entail:
+        def judge_nli(self, premise, hypothesis):
+            return "entail"
+
+    claim = {"s_name": "食源植物补植", "rel": "REQUIRES", "o_name": "榕属"}
+    q1 = "introducing native species can promote key food plant growth"
+    q2 = "this likely represents the minimum home range size"
+    q3 = "the groups occupied tropical montane rainforests"
+    c1, l1 = verify.score_claim(claim, q1, "discussion", _Entail())
+    c2, l2 = verify.score_claim(claim, q2, "discussion", _Entail())
+    c3, l3 = verify.score_claim(claim, q3, "body", _Entail())
+    hits = verify.weak_word_hits(q1 + " " + q2)
+    ok = (l1 == "L2" and l2 == "L2" and l3 == "L1"
+          and "can promote" in hits and "likely" in hits)
+    return ok, (f"can promote -> {c1}/{l1}；likely -> {c2}/{l2}；"
+                f"无弱化词 -> {c3}/{l3}；命中词 {hits}")
 
 
 def t_expert_reject_changes_report():
@@ -294,6 +360,9 @@ CASES = [
     ("流水线：抽取-校验-入库", t_pipeline_full),
     ("流水线：断点续跑不重复", t_checkpoint_resume),
     ("流水线：冲突阻断入库", t_conflict_blocks_commit),
+    ("层级：上下级行政区归并", t_hierarchy_merges_ancestor),
+    ("层级：不同维度不判冲突", t_conflict_respects_dimension),
+    ("第二道：英文弱化词识别", t_english_weak_words),
     ("流水线：专家驳回改变报告", t_expert_reject_changes_report),
     ("第三道：适宜性拦截", t_suitability_gate),
     ("监测数据：字段校验", t_survey_field_validation),

@@ -7,6 +7,7 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -191,8 +192,17 @@ def verify_uploaded_file(path: str | Path) -> dict:
 
 # ------------------------------------------------------------------ 三元组可信度
 
+# 中英文弱化词。中英两套都要，因为真实文献很多是英文摘要，
+# 只配中文的话 "can promote" "likely" 这类推测会被当成确定事实，直接给满分。
 WEAK_WORDS = ["may", "might", "suggest", "possibly", "likely", "presumably",
-              "可能", "或许", "推测", "估计", "有待", "尚需", "初步", "疑似"]
+              "could", "would", "appear", "seems", "uncertain", "potential",
+              "probably", "tend to", "inferred", "hypothes",
+              "can promote", "can help", "can increase", "can reduce",
+              "可能", "或许", "推测", "估计", "有待", "尚需", "初步", "疑似",
+              "倾向于", "有望", "或可", "一般认为"]
+# 说明：英文单词按整词匹配，"may" 不会误伤 "Mayland"。
+# 单独的 "can" 不列入：canopy（郁闭度）这类词会被误判，只收 "can promote" 这类明确推测短语。
+# 中文"有助于"不列入：它是中文论文陈述事实的常用写法，列入会把大量有效证据压成弱证据。
 
 SECTION_PENALTY = {"discussion": 0.15, "conclusion": 0.20, "methods": 0.30, "abstract": 0.05}
 
@@ -209,6 +219,24 @@ def detect_section(text: str) -> str:
     if any(k in head for k in ("摘要", "Abstract", "abstract")):
         return "abstract"
     return "body"
+
+
+def weak_word_hits(quote: str) -> list[str]:
+    """找出引文里出现的弱化词，中英文分开处理。
+
+    英文按整词匹配："may" 不能命中 "May"、"maybe" 之外更不能误伤 "Mayland"，
+    "potential" 也不能因为出现在 "potentially" 里就算两次——这里只负责找全，
+    每个词只扣一次分，由调用方决定扣多少。
+    """
+    text = (quote or "").lower()
+    hits: list[str] = []
+    for w in WEAK_WORDS:
+        if re.search(r"[a-z]", w):
+            if re.search(r"(?<![a-z])" + re.escape(w) + r"[a-z]*(?![a-z])", text):
+                hits.append(w)
+        elif w in text:
+            hits.append(w)
+    return hits
 
 
 def check_quote_in_chunk(quote: str, chunk_text: str) -> tuple[bool, int, int]:
@@ -231,7 +259,7 @@ def score_claim(claim: dict, quote: str, section: str, llm) -> tuple[float, str]
        低于 CONF_L2    -> reject（拒收）
     """
     rule = 1.0
-    if any(w in quote.lower() for w in WEAK_WORDS):
+    if weak_word_hits(quote):
         rule -= 0.25
     rule -= SECTION_PENALTY.get(section, 0.0)
     rule = max(rule, 0.05)

@@ -130,37 +130,63 @@ def _stage_triple_verify(ctx: dict) -> tuple[str, int]:
 
 
 def _stage_conflict(ctx: dict) -> tuple[str, int]:
-    """冲突检测：单值关系出现两个不同宾语就标冲突，谁也不许自动覆盖谁。"""
+    """冲突检测：单值关系出现两个不同宾语就标冲突，谁也不许自动覆盖谁。
+
+    两个例外要先排除，否则队列里全是假冲突：
+      1. 宾语类型不同（行政区 vs 生境类型），说的根本不是同一个维度；
+      2. 宾语互为上下位（霸王岭 ⊂ 国家公园），是粒度差异，不是矛盾。
+    """
     store = ctx["store"]
     claims = store.list_claims(run_id=ctx["run_id"], status="pending")
     groups: dict[tuple, dict] = {}
     for c in claims:
         if not ontology.is_single_valued(c["rel"]):
             continue
-        groups.setdefault((c["s_name"], c["rel"]), {}).setdefault(c["o_name"], []).append(c["claim_id"])
+        groups.setdefault((c["s_name"], c["rel"], c.get("o_type")), {}).setdefault(
+            c["o_name"], []).append(c)
     conflicts = 0
-    for (s, rel), objs in groups.items():
-        if len(objs) < 2:
+    for (s, rel, o_type), objs in groups.items():
+        flat = [c for lst in objs.values() for c in lst]
+        kept, _folded = ontology.collapse_by_hierarchy(flat)
+        remaining = {ontology.normalize_name(c["o_name"]) for c in kept}
+        if len(remaining) < 2:
             continue
-        for ids in objs.values():
-            for cid in ids:
-                store.set_claim_status(cid, "conflict", f"{s} 的 {rel} 存在多个取值：{list(objs)}")
-                conflicts += 1
+        for c in flat:
+            store.set_claim_status(
+                c["claim_id"], "conflict",
+                f"{s} 的 {rel} 在同一维度（{o_type}）存在多个取值：{sorted(objs)}")
+            conflicts += 1
     return "ok", conflicts
 
 
 def _stage_commit(ctx: dict) -> tuple[str, int]:
-    """只有强证据、且没有冲突在身的三元组，才允许写成知识层的边。"""
+    """只有强证据、且没有冲突在身的三元组，才允许写成知识层的边。
+
+    互为上下位的证据不重复建边：保留最细一级，上级的引文并进同一条边的证据列表，
+    这样"霸王岭"这条边上能同时看到三篇文献对它的支持。
+    """
     store = ctx["store"]
     claims = [c for c in store.list_claims(run_id=ctx["run_id"], status="pending")
               if c.get("evidence_level") == "L1"]
-    committed = 0
+    groups: dict[tuple, list[dict]] = {}
     for c in claims:
-        store.upsert_entity(c["s_name"], c["s_type"])
-        store.upsert_entity(c["o_name"], c["o_type"])
-        store.materialize(c)
-        store.set_claim_status(c["claim_id"], "expert_approved")
-        committed += 1
+        groups.setdefault((c["s_name"], c["rel"], c.get("o_type")), []).append(c)
+
+    committed = 0
+    for _key, items in groups.items():
+        kept, folded = ontology.collapse_by_hierarchy(items)
+        for c in kept:
+            store.upsert_entity(c["s_name"], c["s_type"])
+            store.upsert_entity(c["o_name"], c["o_type"])
+            store.materialize(c)
+            store.set_claim_status(c["claim_id"], "expert_approved")
+            committed += 1
+        for anc, target in folded:
+            # 上级概念不单独成边，把它的证据挂到最细那一级上
+            store.materialize({**anc, "o_name": target["o_name"], "o_type": target["o_type"]})
+            store.set_claim_status(anc["claim_id"], "expert_approved",
+                                   f"与 {target['o_name']} 互为上下位，已归并为同一条边的证据")
+            committed += 1
     return "ok", committed
 
 
@@ -208,17 +234,46 @@ def rebuild_edges(store=None) -> int:
 
     必须先清空。否则一条证据被驳回之后，它先前写下的边还挂在那里，
     报告就会继续拿一条已经不成立的结论给出建议。
+    上下位归并在这里同样生效，保证手动重建和流水线入库的结果一致。
     """
     store = store or graph.get_store()
     store.clear_edges()
-    count = 0
+    groups: dict[tuple, list[dict]] = {}
     for c in store.list_claims(status="expert_approved"):
         if c.get("evidence_level") == "L1":
+            groups.setdefault((c["s_name"], c["rel"], c.get("o_type")), []).append(c)
+    count = 0
+    for _key, items in groups.items():
+        kept, folded = ontology.collapse_by_hierarchy(items)
+        for c in kept:
             store.upsert_entity(c["s_name"], c["s_type"])
             store.upsert_entity(c["o_name"], c["o_type"])
             store.materialize(c)
             count += 1
+        for anc, target in folded:
+            store.materialize({**anc, "o_name": target["o_name"], "o_type": target["o_type"]})
+            count += 1
     return count
+
+
+def reassess_conflicts(store=None) -> dict:
+    """对历史数据重算一次冲突。
+
+    层级归并是后加的，老库里已经有一批被误判成冲突的证据。这个函数把它们退回待审，
+    用新规则重判一遍，再把合格的强证据写回知识层。L2 弱证据只重判状态，不会入库。
+    传 run_id=None 让两个阶段作用于全库，而不是某一次运行。
+    """
+    store = store or graph.get_store()
+    old = store.list_claims(status="conflict")
+    for c in old:
+        # 连旧的冲突说明一起清掉，否则页面上还挂着一句已经过期的警告
+        store.update_claim(c["claim_id"], review_status="pending", reject_reason=None)
+    ctx = {"store": store, "run_id": None}
+    conflicts = _stage_conflict(ctx)[1]
+    committed = _stage_commit(ctx)[1]
+    edges = rebuild_edges(store)
+    return {"released": len(old), "conflict": conflicts,
+            "committed": committed, "edges": edges}
 
 
 # ------------------------------------------------------------------ 命令行

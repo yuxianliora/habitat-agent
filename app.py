@@ -272,6 +272,18 @@ elif page == "图谱审核":
     st.caption("采信 = 这条证据被人工认可；驳回 = 永久排除并留痕。"
                "只有 L1 强证据会物化成关系边，采信一条 L2 证据不会把它抬成结论。")
 
+    with st.expander("冲突太多？先按地点层级重判一次（不会改动原文和证据等级）"):
+        st.caption(
+            "老规则把“分布于霸王岭 / 海南热带雨林国家公园 / 白沙”当成三条互相矛盾的结论。"
+            "其实霸王岭就在国家公园里、跨白沙和昌江，是同一个地方的三种粒度。"
+            "这个按钮会把历史冲突退回待审，按上下位关系重判：互为上下级的合并成一条边，"
+            "同级的（例如低地雨林与山地雨林）仍然保留为冲突，交给你裁决。")
+        if st.button("按层级重判历史冲突并重建关系边"):
+            r = pipeline.reassess_conflicts(store)
+            st.success(f"重判完成：退回 {r['released']} 条，仍判冲突 {r['conflict']} 条，"
+                       f"本次入库 {r['committed']} 条，当前关系边 {r['edges']} 条")
+            st.rerun()
+
     claims = store.list_claims(status="pending") + store.list_claims(status="conflict")
     if not claims:
         st.success("没有待审的证据。")

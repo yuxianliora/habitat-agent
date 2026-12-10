@@ -10,12 +10,15 @@ import os
 import pathlib
 
 import streamlit as st
+from streamlit.components.v1 import html as st_html
 
 import config
+import ask
 import eval_extraction
 import expert
 import graph
 import graph_snapshot
+import graph_view
 import llm as llm_mod
 import ontology
 import pipeline
@@ -143,7 +146,7 @@ def flush_store() -> None:
             st.warning(f"云端快照回存失败：{msg}")
 
 st.sidebar.title("生境修复智能体")
-page = st.sidebar.radio("功能", ["文献管理", "图谱审核", "决策报告", "评测自检"])
+page = st.sidebar.radio("功能", ["文献管理", "图谱审核", "知识图谱", "问图谱", "决策报告", "评测自检"])
 st.sidebar.caption(f"存储后端：{store.backend}　抽取模式：{client.mode}")
 st.sidebar.caption(ontology.describe())
 st.sidebar.caption(config.describe())
@@ -167,6 +170,7 @@ with st.sidebar.expander("哪些操作花钱？（只有调模型才花钱）"):
     st.markdown(
         "**会调 DeepSeek 的操作**\n\n"
         "- 开始流水线：每段正文 1 次抽取 + 每条关系 1 次事实核查，文献越多越贵\n"
+        "- 问图谱（知识图谱问答）：每问一句 1 次\n"
         "- 决策报告 → 识别这段话里的数字：1 次\n"
         "- 生成决策报告：每条候选措施 1 次适宜性判断 + 1 次事实核查\n\n"
         "**不花钱的操作**\n\n"
@@ -417,6 +421,135 @@ elif page == "图谱审核":
                     f"{ed.get('reason') or ''}　操作人 {ed.get('reviewer')}")
 
 
+# ================================================================== 图谱可视化
+elif page == "知识图谱":
+    st.header("知识图谱（全量）")
+    st.caption("这张图就是智能体的知识储备量：每跑一篇文献、每采信一条证据，这里就多一个点、多一条线。"
+               "实线＝硬证据，虚线＝证据偏弱（有 L2 或置信度低），灰虚线＝已抽出但还没采信。")
+
+    lit_stats = store.stats()
+    payload = graph_view.build_payload(store)
+    s = payload["stats"]
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("入库文献", lit_stats["literature"])
+    c2.metric("抽出证据", lit_stats["claim"])
+    c3.metric("实体", lit_stats["entity"])
+    c4.metric("已采信关系", lit_stats["edge"])
+    c5.metric("待审关系", s.get("pending", 0))
+    st.caption(f"图上画了 {s['nodes']} 个节点、{s['edges']} 条线（待审证据的端点也算进来，"
+               f"所以比侧栏的库内实体数多一点）。数字只会往上长：文献进来 → 抽证据 → 证据被采信 → 边进图。"
+               "想看它变大的过程，去「文献管理」多喂两篇，再回来刷新。")
+
+    with st.expander("这些知识是谁贡献的？每篇文献往图里加了什么"):
+        accepted_ids = {cid for e in store.list_edges() for cid in (e.get("claim_ids") or [])}
+        rows: dict[str, dict] = {}
+        for c in store.list_claims():
+            d = c.get("doc_id") or "（未知来源）"
+            r = rows.setdefault(d, {"claims": 0, "L1": 0, "edges": set(), "ok": 0})
+            r["claims"] += 1
+            if c.get("evidence_level") == "L1":
+                r["L1"] += 1
+            if c["claim_id"] in accepted_ids:
+                r["ok"] += 1
+                r["edges"].add((c["s_name"], c["rel"], c["o_name"]))
+        if not rows:
+            st.caption("还没有任何文献跑过流水线。")
+        for doc_id, r in sorted(rows.items(), key=lambda kv: -len(kv[1]["edges"])):
+            lit = store.get_literature(doc_id) or {}
+            title = (lit.get("title") or doc_id)[:52]
+            bar = "█" * min(24, max(1, len(r["edges"])))
+            st.markdown(f"- **{title}**　证据 {r['claims']} 条（强证据 {r['L1']}，已采信 {r['ok']}）"
+                        f"　贡献关系 **{len(r['edges'])}** 条　{bar}")
+        st.caption("贡献关系 = 这篇文献的采信证据在图上新增/加强了几条边。同一个结论被两篇文献支持时只算一条边，"
+                   "所以两篇加起来可能比总数多。")
+
+    if not payload["nodes"]:
+        st.info("还没有入库的关系。先去「文献管理」跑流水线，或在「图谱审核」里采信证据。")
+    else:
+        st.caption("拖空白处平移，滚轮缩放，点节点看它连着谁、依据哪句话；左上搜索框输入名字回车会自动跳过去。")
+        st_html(graph_view.render_html(payload, height=780), height=800, scrolling=False)
+        with st.expander("看不清图？看文字版邻接表"):
+            for e in store.list_edges():
+                st.markdown(f"- **{e['s_name']}** —{ontology.REL_LABEL.get(e['rel'], e['rel'])}→ "
+                            f"**{e['o_name']}**　置信度 {round(float(e['confidence']), 2)}　"
+                            f"证据 {len(e.get('claim_ids', []))} 条")
+
+    st.divider()
+    st.subheader("图谱里有哪些东西")
+    by_type: dict[str, list[str]] = {}
+    for ent in store.list_entities():
+        by_type.setdefault(ent["type"], []).append(ent["name"])
+    for etype, names in sorted(by_type.items()):
+        label, color = graph_view._style(etype)
+        st.markdown(f"- **{label}**（{len(names)}）：{'、'.join(sorted(names))}")
+
+
+# ================================================================== 图谱问答
+elif page == "问图谱":
+    st.header("直接问图谱")
+    st.caption("像跟豆包聊天一样问一句话：系统先从图谱里捞出相关的那一小块，再让模型只按这块内容回答，"
+               "并标出依据是哪条关系、哪句原文。检索不花钱，调模型才花钱。")
+
+    st.markdown("**花钱提示**：每问一句 = 1 次模型调用（DeepSeek，通常一两分钱）。"
+                "侧栏「哪些操作花钱？」里能看到自应用启动以来的累计调用次数。")
+
+    hist = st.session_state.setdefault("qa_hist", [])
+    if hist and st.button("清空对话"):
+        st.session_state["qa_hist"] = []
+        st.rerun()
+
+    if not hist:
+        st.markdown("**不知道问什么？点一个试试：**")
+        cols = st.columns(2)
+        for i, ex in enumerate(ask.EXAMPLES):
+            if cols[i % 2].button(ex, key=f"qa_ex_{i}"):
+                with st.spinner("正在查图谱、组织回答……"):
+                    hist.append({"q": ex, "r": ask.answer(store, ex, client)})
+                st.rerun()
+
+    for turn in hist:
+        with st.chat_message("user"):
+            st.markdown(turn["q"])
+        with st.chat_message("assistant"):
+            r = turn.get("r") or {}
+            if r.get("mode") == "empty":
+                st.warning(r.get("answer") or "没检索到相关内容。")
+            else:
+                st.markdown(r.get("answer") or "")
+                meta = []
+                if r.get("confidence"):
+                    meta.append(f"把握度：{r['confidence']}")
+                if r.get("used"):
+                    meta.append("引用：" + "、".join(r["used"]))
+                meta.append(f"检索到 {len(r.get('facts', []))} 条相关关系"
+                            f"（图谱共 {r.get('total_edges', 0)} 条）")
+                if r.get("seeds"):
+                    meta.append("命中实体：" + "、".join(r["seeds"][:5]))
+                st.caption("　·　".join(meta))
+                if r.get("gaps"):
+                    st.warning("图谱里还缺：" + r["gaps"])
+                if r.get("facts"):
+                    with st.expander(f"看依据（{len(r['facts'])} 条关系，带原文）"):
+                        for f in r["facts"]:
+                            tag = "　`待审未采信`" if f["status"] == "pending" else ""
+                            st.markdown(f"**[{f['no']}] {f['s']} —{f['rel_label']}→ {f['o']}**"
+                                        f"　置信度 {f['conf']}　{f['level']}{tag}")
+                            if f.get("doc_title"):
+                                st.caption("来源：" + f["doc_title"])
+                            if f.get("quote"):
+                                st.markdown(f"> {f['quote']}")
+                sub = r.get("sub") or {}
+                if sub.get("nodes"):
+                    st.caption("这次回答用到的图谱部分（点节点能看它连到谁）：")
+                    st_html(graph_view.render_html(sub, height=360), height=380, scrolling=False)
+
+    q = st.chat_input("问一句：霸王岭最要紧的威胁是什么？")
+    if q:
+        with st.spinner("正在查图谱、组织回答……"):
+            hist.append({"q": q, "r": ask.answer(store, q, client)})
+        st.rerun()
+
+
 # ================================================================== 第三页
 elif page == "决策报告":
     st.header("决策报告")
@@ -526,7 +659,18 @@ elif page == "决策报告":
             st.info("未命中任何认知陷阱：本斑块确实存在退化，措施与问题对应。")
 
         st.divider()
-        st.subheader("四、报告正文")
+        st.subheader("四、这份报告用到的图谱路径")
+        used = [m["measure"] for m in rpt["formal"] + rpt["reference"]]
+        sub = graph_view.build_payload(store, seeds=used) if used else {"nodes": [], "stats": {}}
+        if sub["nodes"]:
+            st.caption("只画这份报告真正走过的部分：问题 → 措施 → 它针对的对象。"
+                       "每条线都能点开看到依据哪句原文。")
+            st_html(graph_view.render_html(sub, height=430), height=450, scrolling=False)
+        else:
+            st.info("这份报告没有用到图谱边（可能全部来自专家种子措施）。")
+
+        st.divider()
+        st.subheader("五、报告正文")
         st.markdown(rpt["markdown"])
         path = st.session_state.get("rpt_path")
         if path:

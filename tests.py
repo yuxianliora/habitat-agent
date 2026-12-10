@@ -11,9 +11,11 @@ import tempfile
 import traceback
 
 import config
+import ask
 import expert
 import extract
 import graph
+import graph_view
 import llm as llm_mod
 import ontology
 import pipeline
@@ -406,9 +408,46 @@ def t_numeric_ranges() -> tuple[bool, str]:
           and disjoint == "disjoint" and unknown == "unknown")
     return ok, f"{contained} / {overlap} / {disjoint} / {unknown}"
 
+def t_ask_retrieval():
+    """图谱问答：问"分布在哪"，要能认出实体、捞到分布证据、并画出用到的子图。"""
+    store = _temp_store()
+    doc_id = _prepare(store)
+    pipeline.run_pipeline([doc_id], run_id="ask_run", store=store, llm=llm_mod.get_llm())
+    ret = ask.retrieve(store, "海南长臂猿分布在哪些地方？")
+    facts = ret["facts"]
+    nodes = (ret["sub"].get("stats") or {}).get("nodes", 0)
+    ok = ("海南长臂猿" in ret["seeds"] and len(facts) >= 2
+          and any(f["rel"] == "DISTRIBUTED_IN" for f in facts) and nodes >= 3)
+    return ok, f"命中实体 {ret['seeds']}；事实 {len(facts)} 条；子图 {nodes} 个点"
+
+
+def t_ask_refuses_offtopic():
+    """问图谱不认识的领域，必须明说没有，不许拿图谱里别的东西凑答案。"""
+    store = _temp_store()
+    doc_id = _prepare(store)
+    pipeline.run_pipeline([doc_id], run_id="ask_run2", store=store, llm=llm_mod.get_llm())
+    r = ask.answer(store, "今天海口天气怎么样", llm_mod.get_llm())
+    ok = r["mode"] == "empty" and not r["facts"]
+    return ok, f"模式 {r['mode']}，事实 {len(r['facts'])} 条"
+
+
+def t_graph_includes_pending():
+    """知识图谱要连待审证据一起画（灰虚线），并全部算出坐标，不能漏点。"""
+    store = _temp_store()
+    doc_id = _prepare(store)
+    pipeline.run_pipeline([doc_id], run_id="graph_run", store=store, llm=llm_mod.get_llm())
+    full = graph_view.build_payload(store, include_pending=True)
+    only = graph_view.build_payload(store, include_pending=False)
+    diff = full["stats"]["edges"] - only["stats"]["edges"]
+    ok = (diff == full["stats"]["pending"]
+          and all(isinstance(n.get("x"), float) and isinstance(n.get("y"), float)
+                  for n in full["nodes"]))
+    return ok, (f"含待审 {full['stats']['edges']} 条（待审 {full['stats']['pending']}），"
+                f"只画已采信 {only['stats']['edges']} 条")
+
+
 CASES = [
-    ("本体：拒绝不存在的关系", t_ontology_reject_fake_relation),
-    ("本体：拒绝定义域不符", t_ontology_reject_wrong_domain),
+    ("本体：拒绝不存在的关系", t_ontology_reject_fake_relation),    ("本体：拒绝定义域不符", t_ontology_reject_wrong_domain),
     ("本体：放行合法三元组", t_ontology_accept_normal),
     ("第二道：引文必须能在原文定位", t_quote_must_exist),
     ("第二道：弱化表述降到 L2", t_weak_evidence_goes_L2),
@@ -435,6 +474,9 @@ CASES = [
     ("判据：命中即移出正式措施", t_traps_demote_formal),
     ("专家干预：改值并留痕", t_expert_override),
     ("专家干预：数值区间三态判定", t_numeric_ranges),
+    ("图谱问答：认出实体并给出依据", t_ask_retrieval),
+    ("图谱问答：无关问题不硬答", t_ask_refuses_offtopic),
+    ("知识图谱：待审证据也上图", t_graph_includes_pending),
 ]
 
 if __name__ == "__main__":

@@ -1,0 +1,685 @@
+"""知识图谱可视化。
+
+设计取舍：
+1. 不引任何外部 JS/CSS（vis-network、echarts 都走 CDN）。云端在国内，CDN 时通时不通，
+   一旦挂掉整个图就白屏；所以这里把布局算在 Python 端，前端只画 SVG + 少量原生 JS。
+2. 布局是「放射状分层 + 力导向微调」：以度数最大的实体为圆心，按跳数一层层往外摆，
+   每个节点的扇区按它的叶子数分配，所以同一篇文献抽出来的关系会聚在一起，
+   不会像纯力导向那样把 15 个点甩到四个角、中间一片空白。
+   同一个库每次画出来位置一样（固定随机种子），论文截图可复现。
+3. 图里的线只画已经入库的关系边；虚线表示该边证据不算硬（置信度低于 0.75
+   或含 L2 证据），一眼能看出哪条结论站得稳、哪条还虚。
+4. 节点数上百时标签会糊成一团，所以只给度数靠前的节点常显标签，其余鼠标移上去才显示。
+"""
+from __future__ import annotations
+
+import json
+import math
+import random
+from collections import defaultdict
+
+# 类型 -> (中文名, 颜色)。颜色按"物种/食源/威胁/措施"这些含义区分，不看图例也能猜个大概。
+TYPE_STYLE = {
+    "Species": ("物种", "#E8833A"),
+    "FoodPlant": ("食源植物", "#6BA84F"),
+    "HabitatPatch": ("生境斑块", "#4C7BE0"),
+    "Location": ("地点", "#2F6F8F"),
+    "Threat": ("威胁", "#C0392B"),
+    "Measure": ("修复措施", "#2E7D6B"),
+    "Indicator": ("监测指标", "#4AA3B8"),
+}
+DEFAULT_STYLE = ("其他", "#8A8A8A")
+
+
+def _style(etype: str) -> tuple[str, str]:
+    return TYPE_STYLE.get(etype, DEFAULT_STYLE)
+
+
+# ---------------------------------------------------------------- 布局
+
+def _components(nodes: list[dict], edges: list[dict]) -> tuple[list[list[str]], dict]:
+    """把图拆成连通分量，返回 (分量列表, 邻接表)。分量按大小排序，最大的在前。"""
+    adj: dict[str, list[str]] = defaultdict(list)
+    for e in edges:
+        adj[e["s"]].append(e["o"])
+        adj[e["o"]].append(e["s"])
+    seen: set[str] = set()
+    comps: list[list[str]] = []
+    for nd in nodes:
+        start = nd["id"]
+        if start in seen:
+            continue
+        stack, comp = [start], []
+        seen.add(start)
+        while stack:
+            u = stack.pop()
+            comp.append(u)
+            for v in adj[u]:
+                if v not in seen:
+                    seen.add(v)
+                    stack.append(v)
+        comps.append(comp)
+    comps.sort(key=len, reverse=True)
+    return comps, adj
+
+
+def _radial(comp: list[str], adj: dict, deg: dict,
+            rotation: float = 0.0) -> dict[str, tuple[float, float]]:
+    """单个连通分量的放射布局：度数最大的点当圆心，按 BFS 跳数分层。"""
+    root = max(comp, key=lambda k: (deg.get(k, 0), k))
+    level = {root: 0}
+    parent = {root: None}
+    order = [root]
+    for u in order:
+        for v in adj[u]:
+            if v not in level:
+                level[v] = level[u] + 1
+                parent[v] = u
+                order.append(v)
+    children: dict[str, list[str]] = defaultdict(list)
+    for v, p in parent.items():
+        if p is not None:
+            children[p].append(v)
+    for p in children:
+        children[p].sort(key=lambda k: (-deg.get(k, 0), k))
+
+    # 叶子权重：一个节点占的扇区大小跟它下面有多少个点成正比，避免大簇被挤成一条线
+    weight: dict[str, float] = {}
+
+    def calc(u: str) -> float:
+        kids = children.get(u, [])
+        weight[u] = 1.0 + sum(calc(c) for c in kids) if kids else 1.0
+        return weight[u]
+
+    calc(root)
+
+    ang: dict[str, float] = {root: 0.0}
+    span: dict[str, float] = {root: 2 * math.pi}
+
+    stack = [(root, 0.0, 2 * math.pi)]
+    while stack:
+        u, a0, a1 = stack.pop()
+        kids = children.get(u, [])
+        if not kids:
+            continue
+        total = sum(weight[c] for c in kids) or 1.0
+        cur = a0
+        for c in kids:
+            share = (a1 - a0) * weight[c] / total
+            ang[c] = cur + share / 2
+            span[c] = share
+            stack.append((c, cur, cur + share))
+            cur += share
+
+    maxlv = max(level.values()) or 1
+    pos: dict[str, tuple[float, float]] = {}
+    cos_r, sin_r = math.cos(rotation), math.sin(rotation)
+    for u in comp:
+        lv = level[u]
+        if lv == 0:
+            pos[u] = (0.0, 0.0)
+            continue
+        r = (lv / maxlv) ** 0.85
+        r = 0.34 + 0.66 * r
+        x, y = math.cos(ang[u]) * r, math.sin(ang[u]) * r
+        # 每个簇整体转一个角度，避免所有簇都横着排成一条线
+        pos[u] = (x * cos_r - y * sin_r, x * sin_r + y * cos_r)
+    return pos
+
+
+def _place_circle(placed: list[tuple[float, float, float]], r: float) -> tuple[float, float]:
+    """圆打包：给半径 r 的新圆找一个不压住已有圆的位置，从内往外螺旋试。"""
+    r0 = placed[0][2] if placed else 0.0
+    base = r0 + r
+    for step in range(0, 40):
+        ring = base + step * max(0.05, r * 0.5)
+        for k in range(36):
+            a = 2 * math.pi * k / 36 + step * 0.42
+            cx, cy = math.cos(a) * ring, math.sin(a) * ring
+            if all(math.hypot(cx - px, cy - py) >= (r + pr) * 1.03 for px, py, pr in placed):
+                return cx, cy
+    a = 2 * math.pi * len(placed) / 7
+    return math.cos(a) * base * 2.0, math.sin(a) * base * 2.0
+
+
+def _layout(nodes: list[dict], edges: list[dict], width: float = 1080, height: float = 760,
+            seed: int = 20261210) -> None:
+    """原地写入 x / y。先把每个连通分量排成小放射簇，再打包到画布，最后统一缩放铺满。"""
+    n = len(nodes)
+    if n == 0:
+        return
+    if n == 1:
+        nodes[0]["x"], nodes[0]["y"] = width / 2, height / 2
+        return
+
+    deg: dict[str, int] = {}
+    for e in edges:
+        deg[e["s"]] = deg.get(e["s"], 0) + 1
+        deg[e["o"]] = deg.get(e["o"], 0) + 1
+
+    comps, adj = _components(nodes, edges)
+    pos: dict[str, tuple[float, float]] = {}
+    placed: list[tuple[float, float, float]] = []
+
+    for i, comp in enumerate(comps):
+        local = _radial(comp, adj, deg, rotation=i * 2.399)
+        # 簇的大小跟它的节点数走：2 个点的簇就小，8 个点的簇就大，
+        # 不这样缩放的话，所有簇都挤成半径 1 的小团，簇内两点直接叠在一起。
+        k_s = 0.75 * math.sqrt(len(comp))
+        lr = k_s
+        if i == 0:
+            cx, cy = 0.0, 0.0
+        else:
+            cx, cy = _place_circle(placed, lr + 0.34)
+        placed.append((cx, cy, lr + 0.34))
+        for u, (x, y) in local.items():
+            pos[u] = (cx + x * k_s, cy + y * k_s)
+
+    # 力导向微调：簇内弹簧 + 节点斥力 + 整体向心。
+    # 向心力是关键——纯斥力会让几簇小图各占一角、中间一大片空白；
+    # 加了向心，各簇会被压成一个致密的圆盘，边不重叠又挨得近。
+    rnd = random.Random(seed)
+    idx = list(pos)
+    xs = [pos[u][0] for u in pos]
+    ys = [pos[u][1] for u in pos]
+    span_all = max(max(xs) - min(xs), max(ys) - min(ys)) or 1.0
+    cx0 = (min(xs) + max(xs)) / 2
+    cy0 = (min(ys) + max(ys)) / 2
+    idx.sort(key=lambda u: -deg.get(u, 0))
+    force: dict[str, list[float]] = {u: [0.0, 0.0] for u in pos}
+    dense_graph = n <= 160
+    k = 0.55 if dense_graph else 0.30
+    iters = 70 if dense_graph else 30
+    pull = 0.016 if dense_graph else 0.02
+    for it in range(iters):
+        for f in force.values():
+            f[0] = f[1] = 0.0
+        for i2, u in enumerate(idx):
+            xu, yu = pos[u]
+            for j in range(i2 + 1, len(idx)):
+                v = idx[j]
+                dx, dy = xu - pos[v][0], yu - pos[v][1]
+                d2 = dx * dx + dy * dy
+                if d2 < 1e-6:
+                    dx, dy, d2 = rnd.uniform(-1, 1), rnd.uniform(-1, 1), 1e-3
+                d = math.sqrt(d2)
+                # 只在挨太近时排斥，远了不管，免得整图被斥力撑开
+                if d > 0.78:
+                    continue
+                rep = min(k * k / max(d, 0.08), 0.30) * (1 - d / 0.78)
+                force[u][0] += dx / d * rep; force[u][1] += dy / d * rep
+                force[v][0] -= dx / d * rep; force[v][1] -= dy / d * rep
+        for e in edges:
+            if e["s"] not in pos or e["o"] not in pos:
+                continue
+            a, b = pos[e["s"]], pos[e["o"]]
+            dx, dy = a[0] - b[0], a[1] - b[1]
+            d = math.hypot(dx, dy) or 1e-3
+            att = max(0.0, d - 0.62) * 0.5
+            force[e["s"]][0] -= dx / d * att; force[e["s"]][1] -= dy / d * att
+            force[e["o"]][0] += dx / d * att; force[e["o"]][1] += dy / d * att
+        for u in idx:
+            force[u][0] -= (pos[u][0] - cx0) * pull
+            force[u][1] -= (pos[u][1] - cy0) * pull
+        step_all = (0.011 * (1 - it / iters) + 0.0016)
+        for u in idx:
+            fx, fy = force[u]
+            d = math.hypot(fx, fy) or 1e-9
+            step = min(d, step_all)
+            pos[u] = (pos[u][0] + fx / d * step, pos[u][1] + fy / d * step)
+        for u in idx:
+            fx, fy = force[u]
+            d = math.hypot(fx, fy) or 1e-9
+            step = min(d, step_all)
+            pos[u] = (pos[u][0] + fx / d * step, pos[u][1] + fy / d * step)
+
+    # 归一化：一单位 ≈ 一个节点的期望间距。点少时给 78px，点多时收紧到 38px，
+    # 再受画布大小约束，取小者——这样 18 个点会聚成一块紧凑的网，不会被摊在画布上。
+    # 底部多留 120px，因为图例浮在那儿，不留白就会把最下面一排节点压住。
+    pad_x, pad_top, pad_bottom = 74.0, 52.0, 118.0
+    xs = [p[0] for p in pos.values()]
+    ys = [p[1] for p in pos.values()]
+    minx, maxx, miny, maxy = min(xs), max(xs), min(ys), max(ys)
+    spanx = (maxx - minx) or 1.0
+    spany = (maxy - miny) or 1.0
+    s_fit = min((width - 2 * pad_x) / spanx, (height - pad_top - pad_bottom) / spany)
+    if n <= 6:
+        s_target = 210.0
+    elif n <= 12:
+        s_target = 150.0
+    elif n <= 30:
+        s_target = 86.0
+    elif n <= 90:
+        s_target = 62.0
+    elif n <= 220:
+        s_target = 50.0
+    else:
+        s_target = 38.0
+    s = min(s_fit, s_target)
+
+    midx = (minx + maxx) / 2
+    midy = (miny + maxy) / 2
+    cy_canvas = pad_top + (height - pad_top - pad_bottom) / 2
+    for nd in nodes:
+        x, y = pos.get(nd["id"], (0.0, 0.0))
+        nd["x"] = round(width / 2 + (x - midx) * s, 1)
+        nd["y"] = round(cy_canvas + (y - midy) * s, 1)
+
+
+# ---------------------------------------------------------------- 取数
+
+def build_payload(store, seeds: list[str] | None = None, max_nodes: int = 900,
+                  hops: int | None = None, include_pending: bool = True,
+                  box_w: int = 1080, box_h: int = 760) -> dict:
+    """从库里取出实体和关系边，整理成前端能直接画的 payload。
+
+    seeds 传了就只画这些节点及其邻居（hops 控制几跳，默认 1 跳），
+    用于「本次报告/本次提问用到了哪些图谱路径」。
+    include_pending=True 时，还没采信的证据（待审 / 冲突）也画进图里，
+    用灰色虚线表示——它们也是库里已经抽出来的知识，只是还没过人审。
+    """
+    accepted = store.list_edges()
+    all_claims = store.list_claims()
+    claims = {c["claim_id"]: c for c in all_claims}
+    entities = {e["name"]: e for e in store.list_entities()}
+
+    edges: list[dict] = []
+    for e in accepted:
+        edges.append({**e, "_status": "accepted"})
+    if include_pending:
+        # 待审/冲突的三元组：只补那些还没物化成边的，避免同一条关系画两遍
+        seen = {(e["s_name"], e["rel"], e["o_name"]) for e in accepted}
+        for c in all_claims:
+            if c.get("review_status") not in ("pending", "conflict"):
+                continue
+            key = (c["s_name"], c["rel"], c["o_name"])
+            if key in seen:
+                continue
+            seen.add(key)
+            edges.append({"s_name": c["s_name"], "rel": c["rel"], "o_name": c["o_name"],
+                          "confidence": c.get("confidence") or 0.0,
+                          "claim_ids": [c["claim_id"]], "_status": "pending"})
+
+    all_names = {e["s_name"] for e in edges} | {e["o_name"] for e in edges}
+    if seeds:
+        # 报告里写的是"廊道建设"这类措施名，图谱里可能叫"生态廊道"，
+        # 所以除了精确匹配还要做一次包含匹配，否则小图会空。
+        seed_set: set[str] = set()
+        for sd in seeds:
+            if sd in all_names:
+                seed_set.add(sd)
+                continue
+            cands = [nm for nm in all_names if sd in nm or nm in sd]
+            if cands:
+                seed_set.add(max(cands, key=len))
+        steps = 1 if hops is None else max(0, hops)
+        for _ in range(steps):
+            grow = set(seed_set)
+            for e in edges:
+                if e["s_name"] in seed_set or e["o_name"] in seed_set:
+                    grow.add(e["s_name"]); grow.add(e["o_name"])
+            seed_set = grow
+        edges = [e for e in edges if e["s_name"] in seed_set and e["o_name"] in seed_set]
+        all_names = seed_set
+
+    deg: dict[str, int] = {}
+    for e in edges:
+        deg[e["s_name"]] = deg.get(e["s_name"], 0) + 1
+        deg[e["o_name"]] = deg.get(e["o_name"], 0) + 1
+
+    names: list[str] = []
+    for e in edges:
+        for nm in (e["s_name"], e["o_name"]):
+            if nm not in names:
+                names.append(nm)
+    truncated = 0
+    if len(names) > max_nodes:
+        # 太大的库按度数截断，保证前端不卡；被砍掉的量会报给界面
+        names.sort(key=lambda nm: -deg.get(nm, 0))
+        truncated = len(names) - max_nodes
+        names = names[:max_nodes]
+
+    n = len(names)
+    base_r = 13.0 if n <= 40 else (9.5 if n <= 120 else (6.4 if n <= 300 else 4.8))
+    k_r = 5.2 if n <= 120 else (3.2 if n <= 300 else 2.0)
+
+    max_deg = max(deg.values(), default=1) or 1
+    label_cut = 0
+    if n > 160:
+        # 点太多时只让重要的节点常显名字，其余鼠标移上去再看
+        sorted_deg = sorted(deg.values(), reverse=True)
+        label_cut = sorted_deg[int(n * 0.45)] if sorted_deg else 0
+
+    nodes = []
+    for nm in names:
+        ent = entities.get(nm) or {}
+        etype = ent.get("type") or _guess_type(nm, edges)
+        tlabel, color = _style(etype)
+        d = deg.get(nm, 0)
+        nodes.append({
+            "id": nm, "label": nm, "type": etype, "tlabel": tlabel, "color": color,
+            "deg": d, "r": round(base_r + k_r * math.sqrt(d), 1),
+            "fs": round(10.8 + min(4.2, 1.7 * math.sqrt(d)), 1),
+        })
+    _layout(nodes, [{"s": e["s_name"], "o": e["o_name"]} for e in edges], box_w, box_h)
+
+    node_edges = []
+    for e in edges:
+        if e["s_name"] not in names or e["o_name"] not in names:
+            continue
+        ids = e.get("claim_ids") or []
+        levels = [(claims.get(i) or {}).get("evidence_level") for i in ids]
+        conf = float(e.get("confidence") or 0)
+        quotes = [(claims.get(i) or {}).get("quote") or "" for i in ids]
+        docs = {(claims.get(i) or {}).get("doc_id") or "" for i in ids}
+        node_edges.append({
+            "s": e["s_name"], "o": e["o_name"], "rel": e["rel"],
+            "rel_label": _rel_label(e["rel"]), "conf": round(conf, 2),
+            "claims": len(ids), "levels": levels,
+            "docs": len([d for d in docs if d]),
+            "pending": e.get("_status") == "pending",
+            "dashed": conf < 0.75 or any(lv == "L2" for lv in levels),
+            "quote": next((q for q in quotes if q), "")[:110],
+        })
+
+    legend = [{"label": v[0], "color": v[1]} for k, v in TYPE_STYLE.items()
+              if any(n["type"] == k for n in nodes)]
+    return {
+        "nodes": nodes, "edges": node_edges, "legend": legend,
+        "truncated": truncated, "box": {"w": int(box_w), "h": int(box_h)},
+        "stats": {"nodes": len(nodes), "edges": len(node_edges),
+                  "solid": sum(1 for e in node_edges if not e["dashed"] and not e["pending"]),
+                  "dashed": sum(1 for e in node_edges if e["dashed"] and not e["pending"]),
+                  "pending": sum(1 for e in node_edges if e["pending"]),
+                  "isolated": sum(1 for n in nodes if n["deg"] == 0),
+                  "truncated": truncated},
+    }
+
+
+def _guess_type(name: str, edges: list[dict]) -> str:
+    """实体表里查不到类型时的兜底：按关系方向猜，宁可显示成"其他"也别崩。"""
+    for e in edges:
+        if e["s_name"] == name:
+            return {"FEEDS_ON": "Species", "DISTRIBUTED_IN": "Species",
+                    "THREATENS": "Threat", "MITIGATES": "Measure",
+                    "RESTORES": "Measure", "REQUIRES": "Measure",
+                    "INDICATES": "Indicator"}.get(e["rel"], "Measure")
+        if e["o_name"] == name:
+            return {"DISTRIBUTED_IN": "Location", "THREATENS": "Threat",
+                    "MITIGATES": "Threat", "FEEDS_ON": "FoodPlant"}.get(e["rel"], "HabitatPatch")
+    return "Other"
+
+
+def _rel_label(rel: str) -> str:
+    try:
+        import ontology
+        return ontology.REL_LABEL.get(rel, rel)
+    except Exception:
+        return rel
+
+
+_HTML = """<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+         background:#fff; color:#26313d; }
+  #wrap { position:relative; height:__HEIGHT__px; border:1px solid #e3e8ee;
+          border-radius:10px; overflow:hidden; background:#fff; }
+  #stage { width:100%; height:100%; cursor:grab; }
+  #stage.dragging { cursor:grabbing; }
+  .edge { stroke:#b9c3cf; stroke-width:1.3; fill:none; }
+  .edge.strong { stroke:#93a4b7; }
+  .edge.dashed { stroke-dasharray:6 5; }
+  .edge.pending { stroke:#ccd6e0; stroke-dasharray:3 4; }
+  .edge.hot { stroke:#E8833A; stroke-width:2.6; opacity:1; }
+  .elabel { font-size:11.5px; fill:#7c8894; opacity:0; pointer-events:none; }
+  .elabel.show { opacity:.92; }
+  .node circle { stroke:#fff; stroke-width:2; cursor:pointer; }
+  .node text { font-size:12px; fill:#33414f; text-anchor:middle; pointer-events:none;
+               paint-order:stroke; stroke:#fff; stroke-width:3.5px; }
+  .node.small text { font-size:10.5px; }
+  .node.hidelbl text { opacity:0; }
+  .node.hidelbl:hover text { opacity:1; }
+  .node.dim { opacity:.15; }
+  .node.hot circle { stroke:#26313d; stroke-width:2.5; }
+  .node.hit circle { animation:pulse 1.2s ease-out 3; }
+  @keyframes pulse { 0%{stroke-width:2} 50%{stroke-width:6;stroke:#E8833A} 100%{stroke-width:2} }
+  #bar { position:absolute; left:12px; top:12px; width:250px; }
+  #q { width:100%; padding:7px 10px; border:1px solid #d6dee7; border-radius:8px;
+       font-size:13px; outline:none; background:rgba(255,255,255,.96); }
+  #q:focus { border-color:#8fa8c8; }
+  #hits { margin-top:6px; background:rgba(255,255,255,.97); border:1px solid #e3e8ee;
+          border-radius:8px; overflow:hidden; display:none; max-height:180px; overflow-y:auto; }
+  #hits div { padding:6px 10px; font-size:12.5px; cursor:pointer; border-bottom:1px solid #f2f5f8; }
+  #hits div:last-child { border-bottom:none; }
+  #hits div:hover { background:#f3f7fb; }
+  #hits div i { width:9px; height:9px; border-radius:50%; display:inline-block; margin-right:6px; }
+  #meta { position:absolute; right:12px; bottom:12px; font-size:11.5px; color:#8a97a5;
+          background:rgba(255,255,255,.9); padding:3px 8px; border-radius:7px; }
+  #legend { position:absolute; left:12px; bottom:12px; background:rgba(255,255,255,.94);
+            border:1px solid #e3e8ee; border-radius:10px; padding:9px 12px; font-size:12px;
+            display:flex; flex-wrap:wrap; gap:5px 13px; max-width:62%; }
+  #legend span { display:flex; align-items:center; gap:6px; }
+  #legend i { width:11px; height:11px; border-radius:50%; display:inline-block; }
+  #zoom { position:absolute; right:12px; top:12px; display:flex; flex-direction:column; gap:6px; }
+  #zoom button { width:32px; height:32px; border-radius:8px; border:1px solid #d6dee7;
+                 background:#fff; font-size:15px; cursor:pointer; color:#3d4c5c; }
+  #zoom button:hover { background:#f3f7fb; }
+  #panel { position:absolute; right:12px; top:56px; width:280px; max-height:72%;
+           overflow:auto; background:rgba(255,255,255,.97); border:1px solid #e3e8ee;
+           border-radius:10px; padding:12px; font-size:12.5px; display:none; line-height:1.55; }
+  #panel h3 { margin:0 0 8px; font-size:14px; }
+  #panel .tag { display:inline-block; padding:1px 7px; border-radius:8px; background:#f0f4f8;
+                color:#4a5a6a; margin-left:6px; font-size:11px; }
+  #panel .rel { margin:6px 0; padding-left:8px; border-left:2px solid #e3e8ee; }
+  #panel .q { color:#6b7885; font-size:11.5px; }
+  #panel .close { float:right; cursor:pointer; color:#8a97a5; }
+  #empty { position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
+           color:#8a97a5; font-size:14px; text-align:center; }
+</style></head>
+<body><div id="wrap">
+  <svg id="stage" viewBox="0 0 __W__ __H__" preserveAspectRatio="xMidYMid meet">
+    <g id="viewport">
+      <g id="edges"></g><g id="elabels"></g><g id="nodes"></g>
+    </g>
+  </svg>
+  <div id="bar">
+    <input id="q" placeholder="搜实体名，回车跳过去（例：霸王岭）">
+    <div id="hits"></div>
+  </div>
+  <div id="legend">__LEGEND__</div>
+  <div id="zoom"><button id="zin">+</button><button id="zout">−</button><button id="zreset">⤢</button></div>
+  <div id="meta">__META__</div>
+  <div id="panel"></div>
+  <div id="empty" style="display:none">这个库还没有入库的关系边。<br>先去「文献管理」跑一遍流水线，再回来看图。</div>
+</div>
+<script>
+const DATA = __PAYLOAD__;
+const W = __W__, H = __H__;
+const svg = document.getElementById('stage'), vp = document.getElementById('viewport');
+const gEdges = document.getElementById('edges'), gLabels = document.getElementById('elabels');
+const gNodes = document.getElementById('nodes'), panel = document.getElementById('panel');
+const NS = 'http://www.w3.org/2000/svg';
+let scale = 1, tx = 0, ty = 0;
+const nodes = {}, nodeEls = {}, adj = {};
+DATA.nodes.forEach(n => { nodes[n.id] = n; adj[n.id] = []; });
+DATA.edges.forEach(e => {
+  (adj[e.s] = adj[e.s] || []).push(e); (adj[e.o] = adj[e.o] || []).push(e);
+});
+function el(tag, attrs, parent) {
+  const x = document.createElementNS(NS, tag);
+  for (const k in attrs) x.setAttribute(k, attrs[k]);
+  if (parent) parent.appendChild(x);
+  return x;
+}
+const LABELS_ON = DATA.edges.length <= 40;
+DATA.edges.forEach((e, i) => {
+  const a = nodes[e.s], b = nodes[e.o];
+  if (!a || !b) return;
+  const cls = e.pending ? 'edge pending' : ('edge' + (e.dashed ? ' dashed' : ' strong'));
+  const p = el('line', {x1:a.x, y1:a.y, x2:b.x, y2:b.y, class:cls}, gEdges);
+  p.style.strokeWidth = (0.9 + Math.min(e.claims, 4) * 0.55).toFixed(1);
+  // 边标签沿法线偏 9px，免得跟节点名字叠在一起
+  const mx = (a.x+b.x)/2, my = (a.y+b.y)/2;
+  const len = Math.hypot(b.x-a.x, b.y-a.y) || 1;
+  const ox = -(b.y-a.y)/len*9, oy = (b.x-a.x)/len*9;
+  const t = el('text', {x:mx + ox, y:my + oy - 2, class:'elabel'}, gLabels);
+  t.textContent = e.rel_label;
+  if (LABELS_ON) t.classList.add('show');
+  e._el = p; e._t = t;
+});
+const dense = DATA.nodes.length > 160;
+DATA.nodes.forEach(n => {
+  const cls = 'node' + (dense && n.deg < __CUT__ ? ' hidelbl' : '') + (n.label.length > 8 ? ' small' : '');
+  const g = el('g', {class:cls, 'data-id':n.id}, gNodes);
+  el('circle', {r:n.r, fill:n.color}, g);
+  const t = el('text', {y:n.r + 12}, g);
+  t.textContent = n.label;
+  t.style.fontSize = (n.fs || 12) + 'px';
+  nodeEls[n.id] = g;
+  g.setAttribute('transform', `translate(${n.x} ${n.y})`);
+  g.addEventListener('click', ev => { ev.stopPropagation(); focusNode(n.id); });
+});
+function apply() { vp.setAttribute('transform', `translate(${tx} ${ty}) scale(${scale})`); }
+function zoomAt(cx, cy, factor) {
+  const ns = Math.min(4.0, Math.max(0.3, scale * factor));
+  tx = cx - (cx - tx) * (ns / scale); ty = cy - (cy - ty) * (ns / scale);
+  scale = ns; apply();
+}
+svg.addEventListener('wheel', e => {
+  e.preventDefault();
+  const r = svg.getBoundingClientRect();
+  zoomAt((e.clientX - r.left) / r.width * W, (e.clientY - r.top) / r.height * H,
+         e.deltaY < 0 ? 1.12 : 0.89);
+}, {passive:false});
+document.getElementById('zin').onclick = () => zoomAt(W/2, H/2, 1.2);
+document.getElementById('zout').onclick = () => zoomAt(W/2, H/2, 0.83);
+document.getElementById('zreset').onclick = () => { scale = 1; tx = 0; ty = 0; apply(); clearFocus(); };
+
+let drag = null;
+svg.addEventListener('mousedown', e => {
+  const r = svg.getBoundingClientRect();
+  const gx = (e.clientX - r.left) / r.width * W, gy = (e.clientY - r.top) / r.height * H;
+  const t = e.target.closest ? e.target.closest('.node') : null;
+  if (t && t.dataset.id) {
+    drag = {mode:'node', id:t.dataset.id, ox:gx, oy:gy, nx:nodes[t.dataset.id].x, ny:nodes[t.dataset.id].y};
+  } else {
+    drag = {mode:'pan', ox:gx, oy:gy, tx:tx, ty:ty};
+    svg.classList.add('dragging');
+  }
+});
+window.addEventListener('mousemove', e => {
+  if (!drag) return;
+  const r = svg.getBoundingClientRect();
+  const gx = (e.clientX - r.left) / r.width * W, gy = (e.clientY - r.top) / r.height * H;
+  if (drag.mode === 'pan') { tx = drag.tx + (gx - drag.ox); ty = drag.ty + (gy - drag.oy); apply(); return; }
+  const n = nodes[drag.id];
+  n.x = drag.nx + (gx - drag.ox); n.y = drag.ny + (gy - drag.oy);
+  nodeEls[n.id].setAttribute('transform', `translate(${n.x} ${n.y})`);
+  DATA.edges.forEach(ed => { if (ed.s === n.id || ed.o === n.id) redraw(ed); });
+});
+window.addEventListener('mouseup', () => { drag = null; svg.classList.remove('dragging'); });
+function redraw(ed) {
+  const a = nodes[ed.s], b = nodes[ed.o];
+  ed._el.setAttribute('x1', a.x); ed._el.setAttribute('y1', a.y);
+  ed._el.setAttribute('x2', b.x); ed._el.setAttribute('y2', b.y);
+  const mx = (a.x+b.x)/2, my = (a.y+b.y)/2;
+  const len = Math.hypot(b.x-a.x, b.y-a.y) || 1;
+  ed._t.setAttribute('x', mx - (b.y-a.y)/len*9);
+  ed._t.setAttribute('y', my + (b.x-a.x)/len*9 - 2);
+}
+function clearFocus() {
+  DATA.nodes.forEach(n => nodeEls[n.id].classList.remove('dim','hot','hit'));
+  DATA.edges.forEach(e => { e._el.classList.remove('hot'); e._t.classList.toggle('show', LABELS_ON); });
+  panel.style.display = 'none';
+}
+function focusNode(id) {
+  clearFocus();
+  nodeEls[id].classList.add('hot');
+  const neigh = new Set([id]);
+  DATA.edges.forEach(e => {
+    if (e.s === id || e.o === id) { e._el.classList.add('hot'); e._t.classList.add('show'); neigh.add(e.s); neigh.add(e.o); }
+  });
+  DATA.nodes.forEach(n => { if (!neigh.has(n.id)) nodeEls[n.id].classList.add('dim'); });
+  const n = nodes[id];
+  const rows = (adj[id] || []).map(e => {
+    const other = e.s === id ? e.o : e.s;
+    const arrow = e.s === id ? '→' : '←';
+    return `<div class="rel"><b>${arrow} ${e.rel_label} ${other}</b>
+      <span class="tag">置信度 ${e.conf}</span><span class="tag">${e.claims} 条证据</span>
+      ${e.docs ? `<span class="tag">${e.docs} 篇文献</span>` : ''}
+      ${e.pending ? '<span class="tag" style="background:#fdf3e6;color:#b8721f">待审，未采信</span>' : ''}
+      ${e.dashed && !e.pending ? '<span class="tag">证据偏弱</span>' : ''}
+      ${e.quote ? `<div class="q">「${e.quote}」</div>` : ''}</div>`;
+  }).join('');
+  panel.innerHTML = `<span class="close" onclick="clearFocus()">✕</span>
+    <h3>${n.label}<span class="tag" style="background:${n.color}22;color:${n.color}">${n.tlabel}</span></h3>
+    ${rows ? `图谱里与它有 ${adj[id].length} 条关系` : '孤立节点：还没有采信的关系连到它'}
+    ${rows}`;
+  panel.style.display = 'block';
+}
+// 搜索：列出所有包含关键字的实体，点一条就跳过去
+const q = document.getElementById('q'), hits = document.getElementById('hits');
+function search(kw) {
+  kw = (kw || '').trim();
+  hits.innerHTML = ''; hits.style.display = 'none';
+  if (!kw) return;
+  const exact = DATA.nodes.filter(n => n.label === kw);
+  const part = DATA.nodes.filter(n => n.label !== kw && n.label.includes(kw));
+  const list = exact.concat(part).slice(0, 10);
+  if (!list.length) { hits.innerHTML = '<div style="color:#8a97a5">没有叫「' + kw + '」的实体</div>'; hits.style.display = 'block'; return; }
+  list.forEach(n => {
+    const d = document.createElement('div');
+    d.innerHTML = `<i style="background:${n.color}"></i>${n.label}` +
+      `<span style="float:right;color:#9aa7b4">${n.tlabel}·${n.deg}条</span>`;
+    d.onclick = () => { jump(n.id); hits.style.display = 'none'; };
+    hits.appendChild(d);
+  });
+  hits.style.display = 'block';
+  if (list.length === 1) jump(list[0].id);
+}
+function jump(id) {
+  const hit = nodes[id];
+  scale = Math.min(2.4, Math.max(scale, 1.5));
+  tx = W/2 - hit.x * scale; ty = H/2 - hit.y * scale; apply();
+  focusNode(id);
+  nodeEls[id].classList.remove('hit');
+  void nodeEls[id].offsetWidth;
+  nodeEls[id].classList.add('hit');
+  q.value = id;
+}
+q.addEventListener('input', () => search(q.value));
+q.addEventListener('keydown', ev => {
+  if (ev.key === 'Enter') { ev.preventDefault(); search(q.value); }
+  if (ev.key === 'Escape') { hits.style.display = 'none'; }
+});
+svg.addEventListener('click', () => { clearFocus(); hits.style.display = 'none'; });
+if (!DATA.nodes.length) { document.getElementById('empty').style.display = 'flex'; }
+</script></body></html>"""
+
+
+def render_html(payload: dict, height: int = 780) -> str:
+    legend = "".join(
+        f'<span><i style="background:{x["color"]}"></i>{x["label"]}</span>' for x in payload["legend"])
+    legend += ('<span><i style="background:#93a4b7"></i>实线＝硬证据</span>'
+               '<span><i style="background:#b9c3cf;border-radius:0;height:2px"></i>虚线＝证据偏弱</span>')
+    s = payload.get("stats", {})
+    meta = f'{s.get("nodes", 0)} 实体 / {s.get("edges", 0)} 关系'
+    if s.get("pending"):
+        meta += f'（其中 {s["pending"]} 条待审未采信）'
+    if payload.get("truncated"):
+        meta += f'　还有 {payload["truncated"]} 个低连接实体未画'
+    if s.get("pending"):
+        legend += ('<span><i style="background:#ccd6e0;border-radius:0;height:2px"></i>'
+                   '灰虚线＝待审未采信</span>')
+    degs = sorted([n["deg"] for n in payload["nodes"]], reverse=True)
+    cut = degs[int(len(degs) * 0.55)] if degs else 0
+    box = payload.get("box") or {"w": 1080, "h": 760}
+    return (_HTML
+            .replace("__HEIGHT__", str(height))
+            .replace("__W__", str(box["w"])).replace("__H__", str(box["h"]))
+            .replace("__CUT__", str(cut))
+            .replace("__LEGEND__", legend)
+            .replace("__META__", meta)
+            .replace("__PAYLOAD__", json.dumps(payload, ensure_ascii=False)))

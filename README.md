@@ -48,6 +48,28 @@ python backup.py --keep 14             # 整库备份
 
 Neo4j：`E:\neo4j\start.cmd` 启动，bolt 7687，标签前缀 `HR_`。云端没有本机库，自动退回 SQLite。
 
+## 长期使用：把数据放到云端图库
+
+云端应用的文件系统是临时的，重启就清空。要长期积累文献和证据，配一个云端 Neo4j（AuraDB Free 即可），只要三个值：
+
+```toml
+# Streamlit 应用 → Settings → Secrets
+NEO4J_URI = "neo4j+s://xxxxxxxx.databases.neo4j.io"
+NEO4J_USER = "neo4j"
+NEO4J_PASSWORD = "xxxxxxxxxxxx"
+NEO4J_LABEL_PREFIX = "HR_"
+```
+
+配好之后 `config.py` 会自动判定走图数据库（地址不是本机且给了密码就切），侧栏显示"存储：云端图数据库（…）｜重启不丢"，黄色警告消失。地址填错或密码错，界面不会白屏，会退回临时库并把失败原因写在侧栏。
+
+验收别只看网页上"显示出来了"，跑一次：
+
+```powershell
+python persist_check.py
+```
+
+它写入一条探针、换新连接再读回来，等价于重启后的读取。输出"持久化可用"才算真持久。
+
 ## 当前实测数字
 
 - 抽取：P 0.875 / R 0.875 / F1 0.875，引文可定位 100%（12 条全部可定位）

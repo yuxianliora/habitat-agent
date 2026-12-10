@@ -1,0 +1,231 @@
+"""大模型调用层。
+
+两种模式：
+  mock   —— 完全离线。用本体里的别名表和触发词做规则抽取，用来跑通全流程、写单元测试。
+           它的输出不精确，但结构和大模型一致，所以流程逻辑可以在没有 API 的情况下验证。
+  openai —— 任意 OpenAI 兼容接口（豆包方舟 / DeepSeek / 本地 vLLM 都行），改 base_url 即可。
+
+对外只暴露两个动作：extract_triples（从一段文本抽三元组）、judge_nli（判断一段原文是否支持某条断言）。
+"""
+from __future__ import annotations
+
+import json
+import re
+import urllib.error
+import urllib.request
+
+import config
+import ontology
+
+
+# ------------------------------------------------------------------ 工具
+
+def _post_json(url: str, payload: dict, headers: dict, timeout: int) -> dict:
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _extract_json_array(text: str) -> list:
+    """模型经常在 JSON 外面裹一层解释或代码块，这里做容错提取。"""
+    text = text.strip()
+    m = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
+    if m:
+        text = m.group(1).strip()
+    try:
+        out = json.loads(text)
+        if isinstance(out, dict):
+            out = out.get("triples") or out.get("data") or []
+        return out if isinstance(out, list) else []
+    except json.JSONDecodeError:
+        pass
+    start, end = text.find("["), text.rfind("]")
+    if start != -1 and end > start:
+        try:
+            out = json.loads(text[start:end + 1])
+            return out if isinstance(out, list) else []
+        except json.JSONDecodeError:
+            return []
+    return []
+
+
+def split_sentences(text: str) -> list[str]:
+    """中英混合切句。只按强标点切，尽量保留完整语义。"""
+    parts = re.split(r"(?<=[。！？；.!?])\s+|\n+", text)
+    return [p.strip() for p in parts if p and len(p.strip()) >= 8]
+
+
+# ------------------------------------------------------------------ mock 实现
+
+def _scan_entities(sentence: str) -> list[dict]:
+    """在句子里扫出本体收录的实体，同一位置只保留最长的那个别名。"""
+    hits: list[dict] = []
+    lowered = sentence.lower()
+    for alias, (etype, canonical) in ontology.ALIAS_INDEX.items():
+        if len(alias) < 2:
+            continue
+        start = lowered.find(alias)
+        if start == -1:
+            continue
+        hits.append({"start": start, "end": start + len(alias),
+                     "type": etype, "name": canonical, "alias": alias})
+    hits.sort(key=lambda h: (-(h["end"] - h["start"]), h["start"]))
+    kept: list[dict] = []
+    for h in hits:
+        if all(h["end"] <= k["start"] or h["start"] >= k["end"] for k in kept):
+            kept.append(h)
+    kept.sort(key=lambda h: h["start"])
+    return kept
+
+
+def _mock_extract(text: str) -> list[dict]:
+    triples: list[dict] = []
+    for sent in split_sentences(text):
+        ents = _scan_entities(sent)
+        if len(ents) < 2:
+            continue
+        for rel, spec in ontology.RELATIONS.items():
+            trig = spec.get("triggers", [])
+            if not any(t in sent for t in trig):
+                continue
+            s_cand = next((e for e in ents if e["type"] in spec["domain"]), None)
+            o_cand = next((e for e in ents if e["type"] in spec["range"] and (not s_cand or e["name"] != s_cand["name"])), None)
+            if not s_cand or not o_cand:
+                continue
+            triples.append({
+                "s_name": s_cand["name"], "s_type": s_cand["type"],
+                "rel": rel,
+                "o_name": o_cand["name"], "o_type": o_cand["type"],
+                "quote": sent,
+            })
+    return triples
+
+
+def _mock_nli(premise: str, hypothesis: str) -> str:
+    """粗略的蕴含判断：断言里的主语和宾语都在原文出现才算支持，出现否定词判为矛盾。"""
+    p = premise.lower()
+    words = re.findall(r"[\u4e00-\u9fa5A-Za-z]+", hypothesis)
+    key_terms = [w for w in words if len(w) >= 2][:6]
+    found = [w for w in key_terms if w.lower() in p]
+    neg = re.search(r"不|非|未|没有|无法|without|\bnot\b", p)
+    if neg and len(key_terms) >= 4 and len(found) >= 4:
+        return "contradict"
+    if key_terms and len(found) >= max(2, int(len(key_terms) * 0.6)):
+        return "entail"
+    return "neutral"
+
+
+# ------------------------------------------------------------------ openai 实现
+
+_EXTRACT_SYSTEM = """你是生物多样性保护领域的知识抽取器。你的任务是从给定的文献片段中，抽取符合指定本体的三元组。
+
+严格要求：
+1. 只能使用给定的实体类型和关系类型，不得自造。
+2. 每条三元组的 quote 必须是原文逐字片段，不得改写、缩写或翻译。
+3. 原文没有明确说出来的关系，不要抽。推测性的表述可以抽，但要在 quote 中保留原文措辞。
+4. 只输出 JSON 数组，不要任何解释文字。
+
+实体类型：{entity_types}
+关系及其定义域/值域：{relations}"""
+
+_NLI_SYSTEM = """你是事实核查器。给定一段原文（前提）和一条断言（假设），判断原文是否支持该断言。
+只输出一个单词：entail（原文明确支持）、neutral（原文提到但没说清）、contradict（原文与之矛盾）。"""
+
+
+# 调用计量。每调一次接口就累加，跑完能算出这次花了多少 token。
+USAGE = {"calls": 0, "prompt_tokens": 0, "completion_tokens": 0}
+
+
+def get_usage() -> dict:
+    return dict(USAGE)
+
+
+def reset_usage() -> None:
+    USAGE.update({"calls": 0, "prompt_tokens": 0, "completion_tokens": 0})
+
+
+def _openai_chat(messages: list[dict], max_tokens: int = 1200) -> str:
+    payload = {
+        "model": config.LLM_MODEL,
+        "messages": messages,
+        "temperature": config.LLM_TEMPERATURE,
+        "max_tokens": max_tokens,
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {config.LLM_API_KEY}",
+    }
+    resp = _post_json(f"{config.LLM_BASE_URL.rstrip('/')}/chat/completions",
+                      payload, headers, config.LLM_TIMEOUT)
+    usage = resp.get("usage") or {}
+    USAGE["calls"] += 1
+    USAGE["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
+    USAGE["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+    return resp["choices"][0]["message"]["content"]
+
+
+def _entity_desc() -> str:
+    return "；".join(f"{k}（{v.get('label','')}）: {v.get('aliases', [])[:6]}"
+                    for k, v in ontology.ENTITY_TYPES.items())
+
+
+def _relation_desc() -> str:
+    return "；".join(
+        f"{rel}（{spec.get('label','')}）主语:{spec['domain']} 宾语:{spec['range']} 触发词:{spec.get('triggers', [])}"
+        for rel, spec in ontology.RELATIONS.items())
+
+
+# ------------------------------------------------------------------ 对外接口
+
+class LLM:
+    def __init__(self, mode: str | None = None):
+        self.mode = (mode or config.LLM_MODE).lower()
+
+    def extract_triples(self, text: str, context: str = "") -> list[dict]:
+        if self.mode == "mock":
+            return _mock_extract(text)
+        system = _EXTRACT_SYSTEM.format(entity_types=_entity_desc(), relations=_relation_desc())
+        user = f"文献片段：\n{text}\n\n上下文：{context or '无'}\n\n请输出三元组 JSON 数组。"
+        raw = _openai_chat([{"role": "system", "content": system},
+                            {"role": "user", "content": user}])
+        out = _extract_json_array(raw)
+        cleaned = []
+        for t in out:
+            if not isinstance(t, dict):
+                continue
+            s, o = t.get("s_name") or t.get("subject"), t.get("o_name") or t.get("object")
+            rel = t.get("rel") or t.get("relation")
+            if not (s and o and rel):
+                continue
+            s_type, s_can = ontology.canonical_of(s)
+            o_type, o_can = ontology.canonical_of(o)
+            cleaned.append({"s_name": s_can, "s_type": s_type, "rel": rel,
+                            "o_name": o_can, "o_type": o_type,
+                            "quote": (t.get("quote") or "").strip()})
+        return cleaned
+
+    def judge_nli(self, premise: str, hypothesis: str) -> str:
+        if self.mode == "mock":
+            return _mock_nli(premise, hypothesis)
+        raw = _openai_chat([{"role": "system", "content": _NLI_SYSTEM},
+                            {"role": "user", "content": f"原文：{premise}\n\n断言：{hypothesis}"}],
+                           max_tokens=16)
+        low = raw.strip().lower()
+        for label in ("contradict", "entail", "neutral"):
+            if label in low:
+                return label
+        return "neutral"
+
+
+_default: LLM | None = None
+
+
+def get_llm(mode: str | None = None) -> LLM:
+    """默认返回全局单例。传 mode 时返回一个临时实例，不影响全局配置。"""
+    global _default
+    if mode:
+        return LLM(mode=mode)
+    if _default is None:
+        _default = LLM()
+    return _default

@@ -1,0 +1,201 @@
+"""文献自动检索（OpenAlex，免费，不需要 key）。
+
+流程：按主题检索 → 拿候选清单（标题/DOI/年份/开放获取 PDF 地址）
+      → 逐条过真伪校验（Crossref）→ 通过才下载全文 → 登记入库。
+不通过的候选直接丢弃，绝不让编造的文献进库。
+"""
+from __future__ import annotations
+
+import json
+import pathlib
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import config
+import verify
+
+OPENALEX = "https://api.openalex.org/works"
+UA = "habitat-agent/1.0 (mailto:research@example.org)"
+
+
+def _get(url: str, timeout: int = 25) -> dict | None:
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return None
+
+
+def _abstract_from_inverted(inv: dict | None) -> str:
+    """OpenAlex 的摘要用倒排索引存，这里还原成一段文字。"""
+    if not inv:
+        return ""
+    positions: list[tuple[int, str]] = []
+    for word, idxs in inv.items():
+        for i in idxs:
+            positions.append((i, word))
+    return " ".join(w for _, w in sorted(positions))[:2000]
+
+
+def search_works(query: str, limit: int = 10, from_year: int | None = None,
+                 only_open_access: bool = True) -> list[dict]:
+    """按主题检索，返回候选清单。"""
+    filters = []
+    if from_year:
+        filters.append(f"from_publication_date:{from_year}-01-01")
+    if only_open_access:
+        filters.append("is_oa:true")
+    params = {
+        "search": query,
+        "per-page": str(max(1, min(limit, 25))),
+        "select": "id,doi,title,publication_year,authorships,open_access,"
+                  "best_oa_location,primary_location,cited_by_count,abstract_inverted_index",
+    }
+    if filters:
+        params["filter"] = ",".join(filters)
+    url = f"{OPENALEX}?{urllib.parse.urlencode(params)}"
+    data = _get(url)
+    if not data:
+        return []
+
+    out = []
+    for w in data.get("results", []):
+        oa = w.get("open_access") or {}
+        best = w.get("best_oa_location") or {}
+        doi = (w.get("doi") or "").replace("https://doi.org/", "")
+        out.append({
+            "title": (w.get("title") or "").strip(),
+            "doi": doi,
+            "year": w.get("publication_year") or 0,
+            "authors": [a.get("author", {}).get("display_name", "")
+                        for a in (w.get("authorships") or [])][:5],
+            "cited_by": w.get("cited_by_count") or 0,
+            "pdf_url": best.get("pdf_url") or "",
+            "landing": best.get("landing_page_url") or "",
+            "is_oa": bool(oa.get("is_oa")),
+            "abstract": _abstract_from_inverted(w.get("abstract_inverted_index")),
+        })
+    return out
+
+
+def _pdf_link_from_html(html: str, base: str) -> str:
+    """很多出版商把 PDF 藏在落地页里，用 citation_pdf_url 元标签指出来。"""
+    import re
+    m = re.search(r'<meta[^>]+name=["\']citation_pdf_url["\'][^>]+content=["\']([^"\']+)',
+                  html, re.I)
+    if not m:
+        m = re.search(r'href=["\']([^"\']+\.pdf(?:[?#][^"\']*)?)["\']', html, re.I)
+    if not m:
+        return ""
+    return urllib.parse.urljoin(base, m.group(1))
+
+
+def download_pdf(url: str, dest: pathlib.Path, max_mb: int = 25) -> tuple[pathlib.Path | None, str]:
+    """下载 PDF。限制体积，校验确实是 PDF 再落盘，避免下回一堆 HTML 错误页。
+
+    返回 (路径或 None, 失败原因)，失败原因要给用户看得懂，不能假装成功。
+    """
+    if not url:
+        return None, "无开放获取链接"
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/pdf"})
+    try:
+        with urllib.request.urlopen(req, timeout=40) as r:
+            ctype = r.headers.get("Content-Type", "").lower()
+            if "pdf" in ctype:
+                data = r.read(max_mb * 1024 * 1024)
+                if not data.startswith(b"%PDF"):
+                    return None, "返回内容不是 PDF"
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data)
+                return dest, ""
+            if "html" in ctype:
+                html = r.read(400 * 1024).decode("utf-8", "ignore")
+                link = _pdf_link_from_html(html, r.geturl())
+                if not link:
+                    return None, "落地页里找不到 PDF 链接（可能要付费或要登录）"
+                return download_pdf(link, dest, max_mb)
+            return None, f"返回类型是 {ctype or '未知'}"
+    except urllib.error.HTTPError as e:
+        return None, f"服务器拒绝 {e.code}（多数是出版社反爬或需订阅）"
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        return None, f"网络失败：{e}"
+
+
+def harvest(query: str, limit: int = 10, download: bool = False,
+            from_year: int | None = None, store=None, log=print) -> dict:
+    """检索 + 校验 + 可选下载，返回汇总。
+
+    只有校验通过的条目才会被登记进库；判为编造的直接拒收。
+    """
+    import graph
+    store = store or graph.get_store()
+    cands = search_works(query, limit=limit, from_year=from_year)
+    log(f"OpenAlex 返回 {len(cands)} 条候选")
+    stats = {"candidates": len(cands), "verified": 0, "suspicious": 0,
+             "hallucinated": 0, "network_failed": 0, "downloaded": 0}
+    accepted: list[str] = []
+    items: list[dict] = []
+
+    for c in cands:
+        v = verify.verify_literature({"title": c["title"], "doi": c["doi"], "year": c["year"]})
+        status = v["status"]
+        stats[status] = stats.get(status, 0) + 1
+        item = {"title": c["title"], "year": c["year"], "doi": c["doi"],
+                "status": status, "reason": v.get("reason"),
+                "title_sim": v.get("title_sim"), "path": "", "note": ""}
+        log(f"  [{status}] {c['title'][:60]}（{c['year']}）" + (f" 相似度 {v.get('title_sim')}" if v.get("title_sim") else ""))
+
+        if status not in ("verified", "suspicious"):
+            items.append(item)
+            continue
+
+        path, fail_reason = None, ""
+        if download and status == "verified":
+            name = (c["doi"].replace("/", "_") or "auto") + ".pdf"
+            dest = pathlib.Path(config.DOC_DIR) / name
+            path, fail_reason = download_pdf(c["pdf_url"] or c["landing"], dest)
+            if path:
+                stats["downloaded"] += 1
+                log(f"    已下载 {path.name}")
+            else:
+                stats["download_failed"] = stats.get("download_failed", 0) + 1
+                log(f"    全文取不到：{fail_reason}")
+                if c.get("abstract"):
+                    base = (c["doi"].replace("/", "_") or "auto")
+                    abs_path = pathlib.Path(config.DOC_DIR) / f"{base}.abstract.txt"
+                    abs_path.parent.mkdir(parents=True, exist_ok=True)
+                    head = f"标题：{c['title']}\n年份：{c['year']}\nDOI：{c['doi']}\n来源：OpenAlex 摘要（非全文）\n\n"
+                    abs_path.write_text(head + c["abstract"], encoding="utf-8")
+                    path = abs_path
+                    stats["abstract_only"] = stats.get("abstract_only", 0) + 1
+                    log(f"    已入库摘要（摘要级证据，证据强度上限 L2）")
+
+        doc_id = store.upsert_literature({
+            "title": c["title"], "doi": c["doi"], "year": c["year"],
+            "source": "auto_search", "verify_status": status,
+            "verify_reason": v.get("reason"), "title_sim": v.get("title_sim"),
+            "path": str(path) if path else None,
+        })
+        accepted.append(doc_id)
+        item["doc_id"] = doc_id
+        item["path"] = str(path) if path else ""
+        item["note"] = fail_reason or ("已下载全文" if path and str(path).endswith(".pdf") else "")
+        items.append(item)
+
+    log(f"结果：候选 {stats['candidates']}，通过 {stats['verified']}，"
+        f"存疑 {stats['suspicious']}，判为编造 {stats['hallucinated']}，"
+        f"下载 {stats['downloaded']}，取不到全文 {stats.get('download_failed', 0)}")
+    return {"stats": stats, "doc_ids": accepted, "candidates": cands, "items": items}
+
+
+if __name__ == "__main__":
+    import argparse
+    ap = argparse.ArgumentParser(description="按主题自动检索文献并校验")
+    ap.add_argument("--query", required=True)
+    ap.add_argument("--limit", type=int, default=5)
+    ap.add_argument("--from-year", type=int, default=None)
+    ap.add_argument("--download", action="store_true", help="对校验通过的开放获取文献下载 PDF")
+    a = ap.parse_args()
+    harvest(a.query, a.limit, a.download, a.from_year)

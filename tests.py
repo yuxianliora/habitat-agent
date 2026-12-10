@@ -1,0 +1,318 @@
+"""自动验收脚本：逐条验证三道校验是否真的生效。
+
+跑法：python tests.py
+全部通过打印 ALL PASS 并返回 0，任何一条不过返回 1。
+"""
+from __future__ import annotations
+
+import pathlib
+import sys
+import tempfile
+import traceback
+
+import config
+import expert
+import extract
+import graph
+import llm as llm_mod
+import ontology
+import pipeline
+import report
+import survey as survey_mod
+import verify
+
+RESULTS: list[tuple[str, bool, str]] = []
+
+
+def check(name: str, fn) -> None:
+    try:
+        ok, detail = fn()
+    except Exception as e:
+        ok, detail = False, f"{type(e).__name__}: {e}\n{traceback.format_exc(limit=2)}"
+    RESULTS.append((name, ok, detail))
+    print(f"{'PASS' if ok else 'FAIL'}  {name}\n      {detail}")
+
+
+def _temp_store():
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="habitat_test_"))
+    return graph.SQLiteStore(str(tmp / "t.db"))
+
+
+DEMO_TITLE = "测试用合成文献"
+DEMO_TEXT = (config.DATA_DIR / "sample_doc.txt").read_text(encoding="utf-8")
+
+
+def _prepare(store):
+    """把演示文献登记成一个"人工上传"文献。"""
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="habitat_doc_"))
+    p = tmp / "demo.txt"
+    p.write_text(DEMO_TEXT, encoding="utf-8")
+    return store.upsert_literature({
+        "title": DEMO_TITLE, "source": "user_upload", "verify_status": "user_uploaded",
+        "verify_reason": "测试用", "path": str(p), "file_hash": verify.file_sha256(p)})
+
+
+# ------------------------------------------------------------------ 用例
+
+def t_ontology_reject_fake_relation():
+    ok, why = ontology.validate_claim({
+        "s_name": "海南长臂猿", "s_type": "Species", "rel": "EATS",
+        "o_name": "榕属", "o_type": "FoodPlant"})
+    return (not ok), f"驳回原因：{why}"
+
+
+def t_ontology_reject_wrong_domain():
+    ok, why = ontology.validate_claim({
+        "s_name": "低地雨林", "s_type": "HabitatPatch", "rel": "FEEDS_ON",
+        "o_name": "榕属", "o_type": "FoodPlant"})
+    return (not ok), f"驳回原因：{why}"
+
+
+def t_ontology_accept_normal():
+    ok, why = ontology.validate_claim({
+        "s_name": "海南长臂猿", "s_type": "Species", "rel": "FEEDS_ON",
+        "o_name": "榕属", "o_type": "FoodPlant"})
+    return ok, f"通过：{why or '合法三元组'}"
+
+
+def t_quote_must_exist():
+    text = "封山育林有助于修复退化的山地雨林。"
+    good, _, _ = verify.check_quote_in_chunk("封山育林有助于修复退化的山地雨林。", text)
+    bad, _, _ = verify.check_quote_in_chunk("封山育林能彻底治好所有退化林地。", text)
+    return (good and not bad), f"原文命中={good}，改写内容命中={bad}（应为 True/False）"
+
+
+def t_weak_evidence_goes_L2():
+    claim = {"s_name": "封山育林", "rel": "MITIGATES", "o_name": "放牧"}
+    quote = "讨论：封山育林可能缓解放牧干扰。"
+    conf, level = verify.score_claim(claim, quote, "discussion", llm_mod.get_llm())
+    return level == "L2", f"分数 {conf}，等级 {level}（弱化词 -0.25、讨论段 -0.15）"
+
+
+def t_strong_evidence_goes_L1():
+    claim = {"s_name": "封山育林", "rel": "RESTORES", "o_name": "山地雨林"}
+    quote = "封山育林有助于修复退化的山地雨林。"
+    conf, level = verify.score_claim(claim, quote, "body", llm_mod.get_llm())
+    return level == "L1", f"分数 {conf}，等级 {level}"
+
+
+def t_no_title_is_hallucinated():
+    r = verify.verify_literature({"title": "", "doi": "", "year": 0})
+    return r["status"] == "hallucinated", f"判定：{r['status']}"
+
+
+def t_short_file_rejected():
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="habitat_short_"))
+    p = tmp / "short.txt"
+    p.write_text("太短。", encoding="utf-8")
+    r = verify.verify_uploaded_file(p)
+    return r["status"] == "invalid", f"判定：{r['status']}，原因：{r['reason']}"
+
+
+def t_pipeline_full():
+    store = _temp_store()
+    doc_id = _prepare(store)
+    res = pipeline.run_pipeline([doc_id], run_id="test_run", store=store, llm=llm_mod.get_llm())
+    st = store.stats()
+    ok = (st["claim"] > 0 and st["edge"] > 0 and st["claim_conflict"] >= 2)
+    return ok, (f"抽取 {st['claim']} 条证据，强证据 {st['claim_L1']} 条，"
+                f"冲突 {st['claim_conflict']} 条，写入关系边 {st['edge']} 条")
+
+
+def t_checkpoint_resume():
+    store = _temp_store()
+    doc_id = _prepare(store)
+    first = pipeline.run_pipeline([doc_id], run_id="resume_run", store=store, llm=llm_mod.get_llm())
+    before = store.stats()["claim"]
+    second = pipeline.run_pipeline([doc_id], run_id="resume_run", store=store, llm=llm_mod.get_llm())
+    after = store.stats()["claim"]
+    logs = [x for x in store.list_logs("resume_run") if x["status"] == "skipped"]
+    ok = (before == after and len(second["summary"]) == 0 and len(logs) >= 7)
+    return ok, f"首次抽取 {first['summary']}，续跑新增阶段 {len(second['summary'])}，证据数 {before}->{after}，跳过 {len(logs)} 步"
+
+
+def t_conflict_blocks_commit():
+    store = _temp_store()
+    doc_id = _prepare(store)
+    pipeline.run_pipeline([doc_id], run_id="conflict_run", store=store, llm=llm_mod.get_llm())
+    dist = [c for c in store.list_claims() if c["rel"] == "DISTRIBUTED_IN"
+            and c["s_name"] == "海南长臂猿"]
+    edges = store.list_edges(rel="DISTRIBUTED_IN", s_name="海南长臂猿")
+    ok = (len(dist) == 2 and all(c["review_status"] == "conflict" for c in dist) and not edges)
+    return ok, f"两条断言状态：{[c['review_status'] for c in dist]}，知识层边数 {len(edges)}（应为 0）"
+
+
+def t_expert_reject_changes_report():
+    store = _temp_store()
+    doc_id = _prepare(store)
+    pipeline.run_pipeline([doc_id], run_id="reject_run", store=store, llm=llm_mod.get_llm())
+    surveys, _ = survey_mod.load_survey_csv(config.DATA_DIR / "sample_survey.csv")
+    target = surveys[0]
+    before = report.assemble(store, target, llm_mod.get_llm(), "reject_run")
+    has_before = any(m["measure"] == "廊道建设" for m in before["formal"])
+
+    claims = [c for c in store.list_claims() if c["s_name"] == "廊道建设"
+              and c["review_status"] == "expert_approved"]
+    for c in claims:
+        store.set_claim_status(c["claim_id"], "expert_rejected", "测试驳回")
+    pipeline.rebuild_edges(store)
+    after = report.assemble(store, target, llm_mod.get_llm(), "reject_run")
+    has_after = any(m["measure"] == "廊道建设" for m in after["formal"])
+    ok = has_before and not has_after
+    return ok, f"驳回前正式含廊道建设={has_before}，驳回后={has_after}，剩余边 {len(store.list_edges())}"
+
+
+def t_survey_field_validation():
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="habitat_csv_"))
+    good = tmp / "good.csv"
+    good.write_text((config.DATA_DIR / "sample_survey.csv").read_text(encoding="utf-8"),
+                    encoding="utf-8")
+    header = good.read_text(encoding="utf-8").splitlines()[0]
+
+    bad_value = tmp / "bad_value.csv"
+    bad_value.write_text(header + "\nBAD-1,2026-01-01,霸王岭,100,120,700,10,2.0,,3,5,20,0.3,1500\n",
+                         encoding="utf-8")     # 郁闭度 120 越界 + 榕属密度缺失
+
+    bad_header = tmp / "bad_header.csv"
+    bad_header.write_text("patch_id,survey_date,canopy_cover_pct\nX-1,2026-01-01,120\n",
+                          encoding="utf-8")     # 缺必填列
+
+    s1, e1 = survey_mod.load_survey_csv(bad_value)
+    s2, e2 = survey_mod.load_survey_csv(bad_header)
+    s3, e3 = survey_mod.load_survey_csv(good)
+    ok = (not s1 and len(e1) >= 2 and not s2 and len(e2) >= 1 and len(s3) == 3 and not e3)
+    return ok, (f"越界+缺字段：采纳 {len(s1)} 行/报错 {len(e1)} 条；"
+                f"缺列：采纳 {len(s2)} 行/报错 {len(e2)} 条；正常文件采纳 {len(s3)} 行")
+
+
+def t_suitability_gate():
+    tmp = _temp_store()
+    surveys, _ = survey_mod.load_survey_csv(config.DATA_DIR / "sample_survey.csv")
+    verdict, note = "ok", ""
+    for s in surveys:
+        if s["patch_id"] == "BWL-03":
+            verdict, note = __import__("rule_engine").suitability("封山育林", s)
+    return verdict == "not_ok", f"BWL-03 判定 {verdict}：{note}"
+
+
+def t_ignore_after_reject():
+    """被驳回的证据不能重新进入知识层。"""
+    store = _temp_store()
+    doc_id = _prepare(store)
+    pipeline.run_pipeline([doc_id], run_id="ig_run", store=store, llm=llm_mod.get_llm())
+    claim = next(c for c in store.list_claims() if c["s_name"] == "食源植物补植")
+    store.set_claim_status(claim["claim_id"], "expert_rejected", "手动驳回")
+    pipeline.rebuild_edges(store)
+    left = [c for c in store.list_claims(status="expert_approved") if c["claim_id"] == claim["claim_id"]]
+    return not left, f"驳回后仍在 approved 列表的条数 {len(left)}"
+
+
+def t_split_one_paragraph_one_chunk():
+    chunks = extract.split_into_chunks("d1", DEMO_TEXT)
+    pages = [c["page"] for c in chunks]
+    ok = len(chunks) > 5 and pages == list(range(1, len(chunks) + 1))
+    return ok, f"切出 {len(chunks)} 块，页码 {pages[:6]}..."
+
+def t_traps_healthy_patch_no_dig():
+    """本来达标的斑块，专家提了工程方案，必须被判据拦下。"""
+    import traps
+    s = {"patch_id": "T-OK", "canopy_cover_pct": 88.0, "fig_density_per_ha": 6.5,
+         "patch_isolation_km": 1.0, "human_disturbance_index": 0.2,
+         "elevation_m": 950.0, "annual_rain_mm": 2100.0, "group_count": 6.0}
+    alerts = traps.scan(s, [{"measure": "封山育林"}, {"measure": "食源植物补植"}], [])
+    codes = {a["code"] for a in alerts}
+    return {"TRAP-1", "TRAP-4"} <= codes, f"命中 {sorted(codes)}"
+
+
+def t_traps_marginal_delay():
+    """只差 2% 就到阈值，且其他指标健康，应当先复测。"""
+    import traps
+    s = {"patch_id": "T-EDGE", "canopy_cover_pct": 58.0, "fig_density_per_ha": 3.2,
+         "patch_isolation_km": 1.5, "human_disturbance_index": 0.3,
+         "elevation_m": 800.0, "annual_rain_mm": 2000.0, "group_count": 4.0}
+    probs = [{"code": "canopy_deficit", "label": "郁闭度不足",
+              "indicator": "canopy_cover_pct", "value": 58.0, "threshold": 60.0, "op": "<"}]
+    alerts = traps.scan(s, [{"measure": "封山育林"}], probs)
+    return any(a["code"] == "TRAP-2" for a in alerts), f"命中 {[a['code'] for a in alerts]}"
+
+
+def t_traps_demote_formal():
+    """命中判据的正式措施必须真的被移出正式清单。"""
+    import traps
+    formal = [{"measure": "封山育林"}, {"measure": "巡护监测"}]
+    reference = []
+    alerts = [{"code": "TRAP-1", "title": "x", "demote": ["封山育林", "巡护监测"]}]
+    moved = traps.apply_to_measures(alerts, formal, reference)
+    return moved == 2 and not formal, f"降级 {moved} 条，剩余正式 {len(formal)} 条"
+
+# ------------------------------------------------------------------ 主程序
+
+def t_expert_override() -> tuple[bool, str]:
+    """专家改值：改完自动采纳、留痕有旧值新值、理由必填。"""
+    store = _temp_store()
+    doc = store.upsert_literature({"title": DEMO_TITLE, "path": "", "verify_status": "verified",
+                                   "source": "synthetic"})
+    cid = store.add_claim({"claim_id": "CLM-OVR", "doc_id": doc, "chunk_id": "C1", "page": 1,
+                           "s_name": "海南长臂猿",
+                           "s_type": "Species", "rel": "DISTRIBUTED_IN", "o_name": "尖峰岭",
+                           "o_type": "Mountain", "quote": "海南长臂猿栖息于尖峰岭。",
+                           "confidence": 0.9, "evidence_level": "L1", "review_status": "pending"})
+    try:
+        expert.override_claim(store, cid, obj="霸王岭", reason="")
+        blank_rejected = False
+    except ValueError:
+        blank_rejected = True
+    expert.override_claim(store, cid, obj="霸王岭", reason="分布记录以霸王岭为准")
+    c = store.get_claim(cid)
+    edits = store.list_expert_edits()
+    ok = (blank_rejected and c["o_name"] == "霸王岭"
+          and c["review_status"] == "expert_approved"
+          and any(e["action"] == "override" and "尖峰岭" in (e["old_value"] or "") for e in edits))
+    return ok, (f"无理由被拒={blank_rejected}，改后宾语={c['o_name']}，"
+                f"状态={c['review_status']}，留痕 {len(edits)} 条")
+
+
+def t_numeric_ranges() -> tuple[bool, str]:
+    """数值区间：覆盖 / 部分重叠 / 真矛盾 / 非数值 四种判定要分开。"""
+    contained = expert.compare_ranges("800-1200 m", "900-1100")["verdict"]
+    overlap = expert.compare_ranges("800-1200 m", "1100-1500")["verdict"]
+    disjoint = expert.compare_ranges("800-1200 m", "1500-1800")["verdict"]
+    unknown = expert.compare_ranges("霸王岭", "1650")["verdict"]
+    ok = (contained == "contained" and overlap == "overlapping"
+          and disjoint == "disjoint" and unknown == "unknown")
+    return ok, f"{contained} / {overlap} / {disjoint} / {unknown}"
+
+CASES = [
+    ("本体：拒绝不存在的关系", t_ontology_reject_fake_relation),
+    ("本体：拒绝定义域不符", t_ontology_reject_wrong_domain),
+    ("本体：放行合法三元组", t_ontology_accept_normal),
+    ("第二道：引文必须能在原文定位", t_quote_must_exist),
+    ("第二道：弱化表述降到 L2", t_weak_evidence_goes_L2),
+    ("第二道：明确表述升到 L1", t_strong_evidence_goes_L1),
+    ("第一道：无标题判为编造", t_no_title_is_hallucinated),
+    ("第一道：过短文件判为不可用", t_short_file_rejected),
+    ("流水线：抽取-校验-入库", t_pipeline_full),
+    ("流水线：断点续跑不重复", t_checkpoint_resume),
+    ("流水线：冲突阻断入库", t_conflict_blocks_commit),
+    ("流水线：专家驳回改变报告", t_expert_reject_changes_report),
+    ("第三道：适宜性拦截", t_suitability_gate),
+    ("监测数据：字段校验", t_survey_field_validation),
+    ("证据：驳回后不可回魂", t_ignore_after_reject),
+    ("分块：一段一块且页码连续", t_split_one_paragraph_one_chunk),
+    ("判据：达标斑块不该上工程", t_traps_healthy_patch_no_dig),
+    ("判据：边缘指标先复测", t_traps_marginal_delay),
+    ("判据：命中即移出正式措施", t_traps_demote_formal),
+    ("专家干预：改值并留痕", t_expert_override),
+    ("专家干预：数值区间三态判定", t_numeric_ranges),
+]
+
+if __name__ == "__main__":
+    for name, fn in CASES:
+        check(name, fn)
+    failed = [r for r in RESULTS if not r[1]]
+    print(f"\n共 {len(RESULTS)} 项，通过 {len(RESULTS) - len(failed)} 项，失败 {len(failed)} 项")
+    if failed:
+        for name, _, detail in failed:
+            print(f"  失败：{name} -> {detail}")
+        sys.exit(1)
+    print("ALL PASS")

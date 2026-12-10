@@ -1,69 +1,63 @@
-# 海南长臂猿生境修复智能体（云端版）
+# 海南长臂猿生境修复智能体
 
-输入一片林地的监测指标，输出**带依据的生境修复决策报告**：退化诊断 → 主导威胁（附证据句与出处）→ 该做 / 先核实再做 / 别做 → 依据 → 数据缺口。
+输入监测数据 → 查知识图谱 → 输出带证据链的修复决策报告。每条结论都能点回文献原文的某一段某一处字符。
 
-判定全程走离线规则引擎，**每轮不调用大模型、零费用**，同一组输入换人操作结果完全一致，可复现、可审计。数字由规则引擎计算，模型不参与生成。
+线上地址：<https://jnkhygtcrb7gticp7anwr9.streamlit.app/>
 
-## 为什么能这样
+## 它在解决什么
 
-这个仓库把决策线真正用到的图数据（海南长臂猿的威胁关系、措施连边、证据句与出处）导出成了一个 248 KB 的 SQLite 文件 `data/habitat_graph.db`，随代码一起走。于是部署时不需要 Neo4j、不需要后端服务、不需要任何模型密钥，一台免费托管平台就能跑。
+生境修复方案最容易出两类错：一是拿一篇"看起来相关"的文献当依据，其实文献根本不存在或说的是别的物种；二是斑块本来没退化，方案里却堆了一堆工程，钱花了、林子还被扰动。系统把这两件事都做成可执行的门槛：
 
-`habitat_agent/local_graph.py` 把 SQLite 包装成与 neo4j driver 同接口的只读对象，因此 `graph_evidence.py`、`run_assessment.py` 一行未改。
+1. **文献真伪**：Crossref + OpenAlex 双源交叉核对，判为编造的当场丢弃，不进库。
+2. **关系可信度**：每条三元组必须带原文逐字引文，引文要能在原文里按字符位置定位；带"可能/或许"的降到 L2，明确的才升 L1。
+3. **输出可靠性**：证据关、适宜性关、事实回查三关全过，才写成"正式措施"，否则进"参考意见"。
+4. **认知陷阱筛查**：5 条判据拦住"斑块本来达标却上工程""边缘指标直接冒进""措施与生境错配""没有前置条件就上马""高成本低收益"。
 
-## 六步判定（顺序写死，换人跑结果一样）
+## 目录与关键文件
 
-1. **判退化**：指标对阈值表，判退化类型与等级
-2. **定海拔带**：600 米以下 / 600–800 / 800–1300 / 1300 以上，决定这块地该不该投入
-3. **查主导威胁**：按退化类型从证据库取威胁证据句，按相关度 + 权重排序
-4. **挑措施**：8 条候选措施逐条核对海拔、植被型、连通性、间距、干扰频次等适用条件
-5. **判三态**：每条措施只给 ✅推荐 / ⚠️需现场核实 / ❌不推荐
-6. **查认知陷阱**：T1 低质量误判、T2 高海拔无效投入、T3 低于适宜带、T4 无病勿修
+| 文件 | 作用 |
+|---|---|
+| `app.py` | 四页界面：文献管理 / 图谱审核 / 决策报告 / 评测自检 |
+| `pipeline.py` | 八步流水线，带 checkpoint，中断可续 |
+| `extract.py` / `llm.py` | 三元组抽取；mock 与真模型两种模式 |
+| `verify.py` | 文献五态校验、引文定位、置信度分级、PDF 抓取 |
+| `graph.py` / `graph_neo4j.py` | 证据层与知识层；SQLite 与 Neo4j 两种后端 |
+| `ontology.yaml` / `ontology.py` | 本体硬约束：7 类实体、7 条关系白名单、别名归一 |
+| `report.py` | 报告组装：诊断、正式措施、参考意见、陷阱筛查、结论 |
+| `traps.py` | 五条认知陷阱判据 + 措施前置条件表 |
+| `search.py` | OpenAlex 自动检索 + 校验 + 摘要入库 |
+| `expert.py` | 专家改值留痕、数值区间冲突判定 |
+| `eval_extraction.py` | 对人工标注基准集算 P/R/F1 与引文可定位率 |
+| `backup.py` | 整库 JSONL 备份，按份数滚动清理 |
+| `tests.py` | 21 项验收测试，全绿才算能用 |
 
-指标不全时不整单拒答：能判的先判，判不了的列成缺口。
+## 跑起来
 
-## 目录
+```powershell
+$env:PYTHONPATH='E:\pylibs'           # 第三方包装在 E 盘，不占 C 盘
+cd 'E:\海南长臂猿生境修复智能体'
 
-```
-app.py                      单页对话界面（Streamlit）
-habitat_agent/              决策线核心
-  rules_engine.py           退化判据、8 条措施适用性、四类陷阱
-  nlu.py                    中文口语 → 指标（纯正则，不调模型）
-  graph_evidence.py         取威胁与措施证据
-  local_graph.py            SQLite 兼容驱动（替代 Neo4j）
-  report.py                 生成完整报告与缺口清单
-  rules/                    degradation_rules.yaml / measures.yaml / 文献账本
-  samples/                  三个对照斑块（易误判 / 不该修 / 重度退化）
-data/habitat_graph.db       导出的证据库（实体 1644、文本块 141、文献 17）
-scripts/export_graph.py     从 Neo4j 重新导出证据库
-```
-
-## 本地运行
-
-```bash
-pip install -r requirements.txt
-streamlit run app.py
-```
-
-## 部署
-
-见 `部署说明.md`。Streamlit Community Cloud 免费版即可：公开应用不限数量，2 核 / 2.7 GB 内存，12 小时无访问会休眠，访问者点一下即可唤醒。
-
-## 更新证据库
-
-在原机器上改完图谱后重导一次：
-
-```bash
-python scripts/export_graph.py --out data/habitat_graph.db --env ../graph-rag-agent/.env
-git add data/habitat_graph.db && git commit -m "update evidence db"
+python tests.py                        # 21 项验收
+python -m streamlit run app.py --server.port 8511   # 本地界面
+python eval_extraction.py              # 抽取质量评测
+python search.py --query "Hainan gibbon habitat" --limit 5   # 自动检索
+python backup.py --keep 14             # 整库备份
 ```
 
-## 已知短板
+真模型：在 `.streamlit/secrets.toml` 或环境变量里配 `HABITAT_LLM_BASE / KEY / MODEL`，走 OpenAI 兼容接口（DeepSeek、豆包方舟、本地 vLLM 都行）。默认 mock 模式不花钱。
 
-- 关系级溯源只到文献，未到句级的字符位置
-- 图谱中措施存在同义重复（廊桥 / 生态廊桥 / 生态廊道 / 空中天桥），待实体归并
-- 食源匮乏、人为干扰两条阈值为课题组暂定值，尚无文献支撑
-- 决策结论是参考，不是施工方案；落地前必须现场核实
+Neo4j：`E:\neo4j\start.cmd` 启动，bolt 7687，标签前缀 `HR_`。云端没有本机库，自动退回 SQLite。
 
-## 许可
+## 当前实测数字
 
-仅用于课题组科研与教学，未经许可不得用于商业用途。
+- 抽取：P 0.875 / R 0.875 / F1 0.875，引文可定位 100%（12 条全部可定位）
+- 文献校验：双源核对后 4/4 通过
+- 验收：21 项全部 PASS
+- 决策：BWL-01 出 5 条诊断、4 条正式措施；BWL-02 加工程措施被判据拦下
+
+## 已知限制
+
+- 云端演示库是 SQLite，重启清空；真项目请接本机 Neo4j 或托管库。
+- 出版社普遍 403，拿不到全文的文献只能按"摘要级证据（上限 L2）"入库，系统不假装成功。
+- 云端代码通过临时 CDN 下载，链接失效首屏会报"代码包下载失败"。永久化办法：把源码直接上传进 GitHub 仓库。
+- 抽取质量取决于模型；mock 模式只验证流程，不产出真实结论。

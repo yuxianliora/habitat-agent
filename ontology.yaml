@@ -1,0 +1,228 @@
+# 海南长臂猿生境修复领域本体
+# 作用：约束大模型抽取的实体类型和关系类型，不合法的直接拒收，不让模型随便造词。
+# aliases 里第一条作为该实体的规范名称（canonical name），其余是别名，用于文本命中与归一化。
+
+version: 1
+domain: 海南长臂猿生境修复
+
+entity_types:
+
+  Species:
+    label: 物种
+    aliases: ["海南长臂猿", "Nomascus hainanus", "Hainan gibbon"]
+
+  FoodPlant:
+    label: 食源植物
+    aliases:
+      - "榕属"
+      - "Ficus"
+      - "榕树"
+      - "高山榕"
+      - "Ficus altissima"
+      - "黄毛榕"
+      - "Ficus esquiroliana"
+      - "凸脉榕"
+      - "Ficus nervosa"
+      - "海南蒲桃"
+      - "Syzygium hainanense"
+      - "红锥"
+      - "Castanopsis hystrix"
+      - "岭南青冈"
+      - "Cyclobalanopsis championii"
+    # 归一表：写法不同、其实是同一个概念，必须合并成一个节点，
+    # 否则同一个东西在图里裂成好几个点，报告引用时也对不上。
+    canonical:
+      Ficus: 榕属
+      "Ficus spp.": 榕属
+      榕树: 榕属
+      榕属植物: 榕属
+      "Ficus altissima": 高山榕
+      "Ficus esquiroliana": 黄毛榕
+      "Ficus nervosa": 凸脉榕
+      "Syzygium hainanense": 海南蒲桃
+      "Castanopsis hystrix": 红锥
+      "Cyclobalanopsis championii": 岭南青冈
+
+  HabitatPatch:
+    label: 生境斑块
+    aliases:
+      - "生境斑块"
+      - "栖息地"
+      - "原始林"
+      - "低地雨林"
+      - "山地雨林"
+      - "生态廊道"
+      - "廊道"
+
+  Threat:
+    label: 干扰因子
+    aliases:
+      - "栖息地破碎化"
+      - "道路建设"
+      - "公路"
+      - "放牧"
+      - "盗猎"
+      - "台风"
+      - "人为干扰"
+      - "农林开垦"
+      - "采药"
+
+  Measure:
+    label: 修复措施
+    aliases:
+      - "食源植物补植"
+      - "补植"
+      - "廊道建设"
+      - "封山育林"
+      - "限制放牧"
+      - "巡护监测"
+      - "生境改造"
+
+  Indicator:
+    label: 监测指标
+    aliases:
+      - "郁闭度"
+      - "冠层覆盖度"
+      - "食源植物密度"
+      - "种群数量"
+      - "隔离度"
+      - "道路距离"
+      - "人为干扰指数"
+
+  Location:
+    label: 地点
+    aliases:
+      - "霸王岭"
+      - "海南热带雨林国家公园"
+      - "白沙"
+      - "昌江"
+      - "东方"
+
+
+# cardinality: single 表示一个主语只应有一个宾语，出现多个才判冲突
+#              multi  表示可以多值，例如一个物种可以吃多种植物，不算冲突
+relations:
+
+  FEEDS_ON:
+    label: 取食
+    domain: [Species]
+    range: [FoodPlant]
+    cardinality: multi
+    triggers: ["为食", "取食", "采食", "食源", "以"]
+
+  DISTRIBUTED_IN:
+    label: 分布于
+    domain: [Species, FoodPlant, HabitatPatch]
+    range: [HabitatPatch, Location]
+    cardinality: single
+    triggers: ["分布于", "栖息于", "见于", "位于", "集中于"]
+
+  THREATENS:
+    label: 威胁
+    domain: [Threat]
+    range: [Species, HabitatPatch, FoodPlant]
+    cardinality: single
+    triggers: ["威胁", "导致", "造成", "干扰", "破坏", "加剧"]
+
+  MITIGATES:
+    label: 缓解
+    domain: [Measure]
+    range: [Threat]
+    cardinality: single
+    triggers: ["缓解", "减少", "降低", "抑制", "控制"]
+
+  RESTORES:
+    label: 修复
+    domain: [Measure]
+    range: [HabitatPatch]
+    cardinality: multi
+    triggers: ["修复", "恢复", "改造", "重建", "补植"]
+
+  REQUIRES:
+    label: 需要
+    domain: [Measure]
+    range: [FoodPlant, HabitatPatch]
+    cardinality: multi
+    triggers: ["需要", "应补植", "优先种植", "依赖"]
+
+  INDICATES:
+    label: 指示
+    domain: [Indicator]
+    range: [HabitatPatch, Threat]
+    cardinality: single
+    triggers: ["指示", "反映", "衡量", "代表"]
+
+
+# 监测指标 -> 问题码 -> 应调用的措施关系
+# 这条链条是"监测数据驱动图谱推理"的落地方式：先由数值触发问题，再按关系去图谱取措施。
+problems:
+
+  canopy_deficit:
+    label: 郁闭度不足
+    indicator: canopy_cover_pct
+    op: "<"
+    threshold: 60
+    remedy_rel: RESTORES
+    remedy_target_type: HabitatPatch
+    prefer_measures: [封山育林, 生境改造]
+
+  food_scarcity:
+    label: 食源资源匮乏
+    indicator: fig_density_per_ha
+    op: "<"
+    threshold: 2
+    remedy_rel: REQUIRES
+    remedy_target_type: FoodPlant
+    prefer_measures: [食源植物补植]
+
+  habitat_isolation:
+    label: 生境斑块隔离
+    indicator: patch_isolation_km
+    op: ">"
+    threshold: 3
+    remedy_rel: RESTORES
+    remedy_target_type: HabitatPatch
+    prefer_measures: [廊道建设]
+
+  human_disturbance:
+    label: 人为干扰偏强
+    indicator: human_disturbance_index
+    op: ">"
+    threshold: 0.6
+    remedy_rel: MITIGATES
+    remedy_target_type: Threat
+    prefer_measures: [限制放牧, 巡护监测]
+
+  population_bottleneck:
+    label: 种群规模过小
+    indicator: group_count
+    op: "<"
+    threshold: 3
+    remedy_rel: MITIGATES
+    remedy_target_type: Threat
+    prefer_measures: [巡护监测, 限制放牧]
+
+
+# 专家种子知识：课题组专家直接录入的基线措施及其适宜性参数
+# 这部分不来自文献，标记为 expert_seed，与文献证据分开统计
+measure_baseline:
+
+  - name: 食源植物补植
+    props: {elev_min: 600, elev_max: 1200, rain_min: 1500}
+    note: 优先补植榕属等关键食源植物，按斑块食源缺口配置
+
+  - name: 廊道建设
+    props: {elev_min: 400, elev_max: 1300, rain_min: 1400}
+    note: 用于连接被隔离的斑块，降低破碎化
+
+  - name: 限制放牧
+    props: {elev_min: 0, elev_max: 1600, rain_min: 1000}
+    note: 减少林下更新被啃食
+
+  - name: 封山育林
+    props: {elev_min: 300, elev_max: 1500, rain_min: 1200}
+    note: 停止干扰，靠自然恢复
+
+  - name: 巡护监测
+    props: {}
+    note: 反盗猎与人为干扰管控

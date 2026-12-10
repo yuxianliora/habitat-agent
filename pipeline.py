@@ -1,0 +1,302 @@
+"""八步流水线。三道校验是这条线上的三个硬闸门，不通过就停在这一步，不往下走。
+
+INGEST -> LIT_VERIFY -> EXTRACT -> ONTOLOGY_CHECK -> TRIPLE_VERIFY
+       -> CONFLICT_CHECK -> COMMIT -> REPORT_CHECK
+
+每一步都把结果写进运行日志，并落一个 checkpoint。中途中断后重跑，
+已完成的步骤会跳过，不会重复烧模型费用，也不会重复写入。
+"""
+from __future__ import annotations
+
+import argparse
+import time
+import uuid
+
+import config
+import extract
+import graph
+import llm as llm_mod
+import ontology
+import report
+import survey as survey_mod
+import verify
+
+STAGES = ["INGEST", "LIT_VERIFY", "EXTRACT", "ONTOLOGY_CHECK",
+          "TRIPLE_VERIFY", "CONFLICT_CHECK", "COMMIT", "REPORT_CHECK"]
+
+QUALIFIED = {"verified", "user_uploaded"}
+
+
+def new_run_id() -> str:
+    return time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:4]
+
+
+# ------------------------------------------------------------------ 各阶段
+
+def _stage_ingest(ctx: dict) -> tuple[str, int]:
+    """把文献正文切块入库。已有块就跳过，避免重复。"""
+    store, count = ctx["store"], 0
+    for doc_id in ctx["doc_ids"]:
+        if store.list_chunks(doc_id):
+            continue
+        lit = store.get_literature(doc_id) or {}
+        path = lit.get("path")
+        if not path:
+            continue
+        try:
+            text = verify.read_document_text(path)
+        except Exception as e:
+            store.log_stage(ctx["run_id"], "INGEST", "failed", f"{doc_id} 读取失败：{e}")
+            continue
+        for chunk in extract.split_into_chunks(doc_id, text):
+            store.add_chunk(chunk)
+            count += 1
+    return "ok", count
+
+
+def _stage_lit_verify(ctx: dict) -> tuple[str, int]:
+    """第一道校验：文献是否真实存在。网络失败单独归类，不退化成"编造"。"""
+    store, count = ctx["store"], 0
+    for doc_id in ctx["doc_ids"]:
+        lit = store.get_literature(doc_id)
+        if not lit:
+            continue
+        if lit.get("verify_status") in QUALIFIED:
+            continue
+        result = verify.verify_literature({
+            "title": lit.get("title"), "doi": lit.get("doi"), "year": lit.get("year")})
+        store.upsert_literature({
+            **lit, "verify_status": result["status"],
+            "verify_reason": result.get("reason"),
+            "title_sim": result.get("title_sim")})
+        if result["status"] == "network_failed":
+            store.log_stage(ctx["run_id"], "LIT_VERIFY", "warn",
+                            f"{lit.get('title')} 网络不可达，请稍后重试或手工上传")
+        count += 1
+    return "ok", count
+
+
+def _stage_extract(ctx: dict) -> tuple[str, int]:
+    """抽取候选三元组，全部先写进证据层，一条都不直接进知识层。"""
+    store, llm, count = ctx["store"], ctx["llm"], 0
+    for doc_id in ctx["doc_ids"]:
+        lit = store.get_literature(doc_id) or {}
+        if lit.get("verify_status") not in QUALIFIED:
+            continue
+        for chunk in store.list_chunks(doc_id):
+            for t in extract.extract_from_chunk(chunk, llm, ctx["run_id"]):
+                store.add_claim(t)
+                count += 1
+    return "ok", count
+
+
+def _stage_ontology(ctx: dict) -> tuple[str, int]:
+    """本体硬校验：类型和关系不在白名单，直接驳回，不给入库机会。"""
+    store = ctx["store"]
+    claims = store.list_claims(run_id=ctx["run_id"], status="pending")
+    rejected = 0
+    for c in claims:
+        if float(c.get("confidence") or 0) > 0:
+            continue                      # 已打过分的不重复判定
+        ok, why = ontology.validate_claim(c)
+        if not ok:
+            store.update_claim(c["claim_id"], review_status="expert_rejected", reject_reason=why)
+            rejected += 1
+    return "ok", rejected
+
+
+def _stage_triple_verify(ctx: dict) -> tuple[str, int]:
+    """第二道校验：原文一致性 + 可信度打分。低于弱证据线直接丢弃。"""
+    store, llm = ctx["store"], ctx["llm"]
+    claims = [c for c in store.list_claims(run_id=ctx["run_id"], status="pending")
+              if float(c.get("confidence") or 0) == 0]
+    scored = 0
+    for c in claims:
+        quote = c.get("quote") or ""
+        chunk = store.get_chunk(c["chunk_id"]) or {}
+        ok, _, _ = verify.check_quote_in_chunk(quote, chunk.get("text", ""))
+        if not ok:
+            store.update_claim(c["claim_id"], review_status="expert_rejected",
+                               reject_reason="引文无法在原文定位")
+            continue
+        conf, level = verify.score_claim(c, quote, c.get("section", "body"), llm)
+        if level == "reject":
+            store.update_claim(c["claim_id"], confidence=conf, evidence_level="reject",
+                               review_status="expert_rejected", reject_reason="证据强度不足")
+        else:
+            store.update_claim(c["claim_id"], confidence=conf, evidence_level=level)
+            scored += 1
+    return "ok", scored
+
+
+def _stage_conflict(ctx: dict) -> tuple[str, int]:
+    """冲突检测：单值关系出现两个不同宾语就标冲突，谁也不许自动覆盖谁。"""
+    store = ctx["store"]
+    claims = store.list_claims(run_id=ctx["run_id"], status="pending")
+    groups: dict[tuple, dict] = {}
+    for c in claims:
+        if not ontology.is_single_valued(c["rel"]):
+            continue
+        groups.setdefault((c["s_name"], c["rel"]), {}).setdefault(c["o_name"], []).append(c["claim_id"])
+    conflicts = 0
+    for (s, rel), objs in groups.items():
+        if len(objs) < 2:
+            continue
+        for ids in objs.values():
+            for cid in ids:
+                store.set_claim_status(cid, "conflict", f"{s} 的 {rel} 存在多个取值：{list(objs)}")
+                conflicts += 1
+    return "ok", conflicts
+
+
+def _stage_commit(ctx: dict) -> tuple[str, int]:
+    """只有强证据、且没有冲突在身的三元组，才允许写成知识层的边。"""
+    store = ctx["store"]
+    claims = [c for c in store.list_claims(run_id=ctx["run_id"], status="pending")
+              if c.get("evidence_level") == "L1"]
+    committed = 0
+    for c in claims:
+        store.upsert_entity(c["s_name"], c["s_type"])
+        store.upsert_entity(c["o_name"], c["o_type"])
+        store.materialize(c)
+        store.set_claim_status(c["claim_id"], "expert_approved")
+        committed += 1
+    return "ok", committed
+
+
+STAGE_FN = {
+    "INGEST": _stage_ingest,
+    "LIT_VERIFY": _stage_lit_verify,
+    "EXTRACT": _stage_extract,
+    "ONTOLOGY_CHECK": _stage_ontology,
+    "TRIPLE_VERIFY": _stage_triple_verify,
+    "CONFLICT_CHECK": _stage_conflict,
+    "COMMIT": _stage_commit,
+}
+
+
+# ------------------------------------------------------------------ 调度
+
+def run_pipeline(doc_ids: list[str], run_id: str | None = None,
+                 store=None, llm=None, resume: bool = True) -> dict:
+    store = store or graph.get_store()
+    llm = llm or llm_mod.get_llm()
+    run_id = run_id or new_run_id()
+    ctx = {"store": store, "llm": llm, "doc_ids": doc_ids, "run_id": run_id}
+    summary: dict[str, int] = {}
+
+    for stage in STAGES:
+        if stage == "REPORT_CHECK":
+            continue                  # 这一步属于报告阶段，见 report.assemble
+        if resume and store.is_done(run_id, stage):
+            store.log_stage(run_id, stage, "skipped", "checkpoint 已存在，跳过")
+            continue
+        try:
+            status, cnt = STAGE_FN[stage](ctx)
+            store.log_stage(run_id, stage, status, "", cnt)
+            store.set_done(run_id, stage)
+            summary[stage] = cnt
+        except Exception as e:
+            store.log_stage(run_id, stage, "failed", f"{type(e).__name__}: {e}")
+            summary[stage] = -1
+            break
+    return {"run_id": run_id, "summary": summary, "store": store}
+
+
+def rebuild_edges(store=None) -> int:
+    """专家改完证据后按当前状态重算知识层：先清空边，再把合格的证据重写一遍。
+
+    必须先清空。否则一条证据被驳回之后，它先前写下的边还挂在那里，
+    报告就会继续拿一条已经不成立的结论给出建议。
+    """
+    store = store or graph.get_store()
+    store.clear_edges()
+    count = 0
+    for c in store.list_claims(status="expert_approved"):
+        if c.get("evidence_level") == "L1":
+            store.upsert_entity(c["s_name"], c["s_type"])
+            store.upsert_entity(c["o_name"], c["o_type"])
+            store.materialize(c)
+            count += 1
+    return count
+
+
+# ------------------------------------------------------------------ 命令行
+
+def _demo() -> None:
+    store = graph.get_store()
+    llm = llm_mod.get_llm()
+    doc_path = config.DATA_DIR / "sample_doc.txt"
+    text = doc_path.read_text(encoding="utf-8")
+    doc_id = store.upsert_literature({
+        "title": "海南长臂猿生境因子与修复措施（项目组演示合成文本）",
+        "doi": "", "year": 2026, "source": "user_upload",
+        "verify_status": "user_uploaded", "verify_reason": "人工上传，演示用合成文本",
+        "path": str(doc_path), "file_hash": verify.file_sha256(doc_path),
+    })
+    print(f"[文献] 已登记 {doc_id}，正文 {len(text)} 字符")
+
+    res = run_pipeline([doc_id], store=store, llm=llm)
+    run_id = res["run_id"]
+    print(f"[流水线] run_id={run_id}")
+    for stage, cnt in res["summary"].items():
+        print(f"  {stage:<16} {'失败' if cnt < 0 else cnt}")
+
+    surveys, errors = survey_mod.load_survey_csv(config.DATA_DIR / "sample_survey.csv")
+    if errors:
+        print("[监测数据] 校验未通过：")
+        for e in errors[:10]:
+            print("  " + e)
+    if not surveys:
+        return
+    for i, s in enumerate(surveys):
+        store.add_survey(s)
+        rpt = report.assemble(store, s, llm, run_id)
+        path = report.save_report(rpt["markdown"], f"{run_id}_{s['patch_id']}")
+        print(f"\n[报告] 斑块 {s['patch_id']}：正式措施 {len(rpt['formal'])} 条，"
+              f"参考意见 {len(rpt['reference'])} 条 -> {path}")
+        for m in rpt["formal"]:
+            print(f"   正式｜{m['measure']}（针对 {'、'.join(m['problem_labels'])}）")
+        for m in rpt["reference"]:
+            print(f"   参考｜{m['measure']}：{'；'.join(m.get('fail_reasons', []))}")
+        if i == 0:
+            print("\n" + rpt["markdown"])
+    if getattr(llm, "mode", "mock") != "mock":
+        u = llm_mod.get_usage()
+        print(f"\n[模型] 本次调用 {u['calls']} 次，输入 {u['prompt_tokens']} tokens，"
+              f"输出 {u['completion_tokens']} tokens")
+    print(f"\n[统计] {store.stats()}")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="海南长臂猿生境修复智能体流水线")
+    ap.add_argument("--demo", action="store_true", help="跑一遍内置演示数据")
+    ap.add_argument("--docs", nargs="*", help="指定要处理的文献编号")
+    ap.add_argument("--search", default=None,
+                    help="按主题自动检索文献（OpenAlex 免费），校验通过的直接进入流水线")
+    ap.add_argument("--limit", type=int, default=5, help="检索条数上限")
+    ap.add_argument("--from-year", type=int, default=None)
+    ap.add_argument("--real", action="store_true", help="本次使用真模型（会花钱），默认走 mock")
+    args = ap.parse_args()
+    if args.real:
+        config.LLM_MODE = "openai"
+    if args.search:
+        import search
+        h = search.harvest(args.search, args.limit, True, args.from_year)
+        docs = [d for d in h["doc_ids"]]
+        store = graph.get_store()
+        usable = [d for d in docs
+                  if any(x["doc_id"] == d and x.get("path") for x in store.list_literature())]
+        print(f"[检索] 入库 {len(docs)} 条，其中 {len(usable)} 条有正文/摘要可抽取")
+        if not usable:
+            print("没有可抽取的正文：全部文献未取到全文，也没有摘要。请把这些文献手工发给智能体。")
+        else:
+            r = run_pipeline(usable, store=store)
+            print(f"[流水线] run_id={r['run_id']} {r['summary']}")
+    elif args.demo:
+        _demo()
+    elif args.docs:
+        r = run_pipeline(args.docs)
+        print(r["summary"])
+    else:
+        ap.print_help()

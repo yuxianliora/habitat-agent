@@ -1,55 +1,453 @@
-"""云端启动器。
+"""Streamlit 界面：文献管理 / 图谱审核 / 决策报告 / 评测自检。
 
-仓库只放这一个文件：启动时把打包好的代码下载下来、解到临时目录，再跑真正的界面。
-十几个模块互相引用，逐文件提交容易版本不同步，打包成一份能保证云端跑的就是本地验证过的那份。
-
-代码包地址失效时页面会直接报错，不会假装跑起来。换包只需改 BUNDLE_URL 和 BUNDLE_VERSION。
+启动：streamlit run app.py
+云端：Streamlit Community Cloud 上无法访问本机 Neo4j，这里会自动退回 SQLite，
+      并用内置样例数据把流程跑通，保证打开就能看到东西。
 """
-import io
+from __future__ import annotations
+
+import os
 import pathlib
-import runpy
-import sys
-import tempfile
-import urllib.request
-import zipfile
 
-BUNDLE_URL = "https://aka.doubaocdn.com/s/8GyhIBsvbV"
-BUNDLE_VERSION = "v4-20261210"
-TARGET = pathlib.Path(tempfile.gettempdir()) / "habitat_agent_code"
-MARKER = TARGET / ".stamp"
+import streamlit as st
 
+import config
+import eval_extraction
+import expert
+import graph
+import llm as llm_mod
+import ontology
+import pipeline
+import report
+import search
+import survey as survey_mod
+import traps
+import verify
 
-def fetch_bundle(timeout: int = 90) -> bytes:
-    req = urllib.request.Request(BUNDLE_URL, headers={"User-Agent": "habitat-agent/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+st.set_page_config(page_title="海南长臂猿生境修复智能体", layout="wide")
 
-
-def unpack() -> pathlib.Path:
-    """MARKER 文件里存版本号：版本不一致就重新解包，防止云端拿到上一次的旧代码。"""
-    if MARKER.exists() and MARKER.read_text(encoding="utf-8").strip() == BUNDLE_VERSION \
-            and (TARGET / "app.py").exists():
-        return TARGET
-    TARGET.mkdir(parents=True, exist_ok=True)
-    data = fetch_bundle()
-    with zipfile.ZipFile(io.BytesIO(data)) as z:
-        names = z.namelist()
-        if "app.py" not in names or "ontology.yaml" not in names:
-            raise RuntimeError("代码包内容不对，缺少 app.py 或 ontology.yaml")
-        z.extractall(TARGET)
-    MARKER.write_text(BUNDLE_VERSION, encoding="utf-8")
-    return TARGET
+# 云端判定：Streamlit Cloud 的代码目录固定在 /mount/src 下
+IS_CLOUD = pathlib.Path("/mount/src").exists()
+if IS_CLOUD and "localhost" in str(config.NEO4J_URI):
+    config.GRAPH_BACKEND = "sqlite"      # 云端连不到本机图数据库，退回文件库
 
 
-try:
-    code_dir = unpack()
-except Exception as exc:  # noqa: BLE001
-    import streamlit as st
+DEMO_TEXT = """⚠ 本文档为项目组编写的演示用合成文本，不是真实文献，仅用于验证流水线能否跑通。
+真实项目请替换为你自己检索或上传的文献，系统会对每篇文献做存在性校验。
 
-    st.error(f"代码包下载失败：{exc}")
-    st.caption("代码包放在临时地址上。若已失效，请把源码直接提交进仓库，或重新发布代码包后改 BUNDLE_URL。")
-    st.stop()
+海南长臂猿以榕属植物的果实为主要食源。
 
-if str(code_dir) not in sys.path:
-    sys.path.insert(0, str(code_dir))
-runpy.run_path(str(code_dir / "app.py"), run_name="__main__")
+海南长臂猿栖息于霸王岭。
+
+栖息地破碎化严重威胁海南长臂猿的种群存续。
+
+道路建设导致生境斑块隔离加剧。
+
+食源植物补植可修复低地雨林的食源缺口。
+
+食源植物补植需要高山榕等榕属植物。
+
+廊道建设能够修复被隔离的生态廊道。
+
+封山育林有助于修复退化的山地雨林。
+
+限制放牧可缓解放牧对林下更新的干扰。
+
+巡护监测能减少盗猎威胁。
+
+郁闭度反映生境斑块的结构质量。
+
+海南长臂猿分布于白沙。
+
+讨论：封山育林可能缓解放牧干扰。
+"""
+
+# 演示用监测数据：三个斑块分别代表「确实退化」「本来很好」「高海拔错配」三种情形
+DEMO_SURVEYS = [
+    {"patch_id": "BWL-01", "survey_date": "2026-11-15", "region_id": "霸王岭",
+     "patch_area_ha": 320.0, "canopy_cover_pct": 52.0, "elevation_m": 780.0, "slope_deg": 22.0,
+     "patch_isolation_km": 4.5, "fig_density_per_ha": 1.2, "food_species_richness": 4.0,
+     "group_count": 2.0, "individual_count": 9.0, "road_distance_m": 80.0,
+     "human_disturbance_index": 0.72, "annual_rain_mm": 1900.0},
+    {"patch_id": "BWL-02", "survey_date": "2026-11-16", "region_id": "霸王岭",
+     "patch_area_ha": 540.0, "canopy_cover_pct": 71.0, "elevation_m": 910.0, "slope_deg": 18.0,
+     "patch_isolation_km": 1.2, "fig_density_per_ha": 3.6, "food_species_richness": 7.0,
+     "group_count": 5.0, "individual_count": 21.0, "road_distance_m": 320.0,
+     "human_disturbance_index": 0.35, "annual_rain_mm": 2050.0},
+    {"patch_id": "BWL-03", "survey_date": "2026-11-17", "region_id": "霸王岭",
+     "patch_area_ha": 180.0, "canopy_cover_pct": 48.0, "elevation_m": 1580.0, "slope_deg": 30.0,
+     "patch_isolation_km": 5.1, "fig_density_per_ha": 1.0, "food_species_richness": 3.0,
+     "group_count": 2.0, "individual_count": 8.0, "road_distance_m": 60.0,
+     "human_disturbance_index": 0.80, "annual_rain_mm": 1750.0},
+]
+
+
+def seed_demo(store) -> str:
+    """把内置演示文献灌进去跑一遍，让人一打开就能看到完整结果。
+
+    文本内嵌在代码里，不依赖数据文件——云端解包目录里有没有 data 都不影响。
+    """
+    doc_dir = config.DOC_DIR
+    doc_dir.mkdir(parents=True, exist_ok=True)
+    doc = doc_dir / "sample_doc.txt"
+    if not doc.exists():
+        doc.write_text(DEMO_TEXT, encoding="utf-8")
+    doc_id = store.upsert_literature({
+        "title": "海南长臂猿生境因子与修复措施（项目组演示合成文本）",
+        "doi": "", "year": 2026, "source": "user_upload",
+        "verify_status": "user_uploaded", "verify_reason": "内置演示文本，非真实文献",
+        "path": str(doc), "file_hash": verify.file_sha256(doc),
+    })
+    pipeline.run_pipeline([doc_id], store=store, llm=llm_mod.get_llm("mock"))
+    for r in DEMO_SURVEYS:
+        store.add_survey(r)
+    return doc_id
+
+
+@st.cache_resource
+def bootstrap():
+    store = graph.get_store()
+    if store.list_literature():
+        return store
+    try:
+        seed_demo(store)
+    except Exception as exc:  # noqa: BLE001
+        # 灌数据失败不能把整个页面拖垮，页面上给个手动按钮兜底
+        st.session_state["seed_error"] = str(exc)
+    return store
+
+
+store = bootstrap()
+client = llm_mod.get_llm()
+
+st.sidebar.title("生境修复智能体")
+page = st.sidebar.radio("功能", ["文献管理", "图谱审核", "决策报告", "评测自检"])
+st.sidebar.caption(f"存储后端：{store.backend}　抽取模式：{client.mode}")
+st.sidebar.caption(ontology.describe())
+if IS_CLOUD:
+    st.sidebar.caption("云端演示模式：图数据库用文件库替代，数据重启后重置")
+
+stats = store.stats()
+st.sidebar.markdown(
+    f"文献 {stats['literature']}（可用 {stats['literature_verified']}）  \n"
+    f"证据 {stats['claim']}（强证据 {stats['claim_L1']}）  \n"
+    f"待审 {stats['claim_pending']}　冲突 {stats['claim_conflict']}  \n"
+    f"实体 {stats['entity']}　关系 {stats['edge']}"
+)
+
+
+# ================================================================== 第一页
+if page == "文献管理":
+    st.header("文献入库与校验")
+    st.caption("这个环节解决两件事：文献是不是真的存在，以及它进来之后能不能被切块追溯。")
+
+    if st.session_state.get("seed_error"):
+        st.warning(f"启动时自动灌演示数据失败：{st.session_state['seed_error']}")
+    if store.stats()["literature"] == 0:
+        st.info("库里还是空的。可以先灌一份内置演示数据，把整条流程走通，再换成真实文献。")
+        if st.button("灌入演示数据（1 篇合成文本 + 3 个斑块监测记录）", type="primary"):
+            with st.spinner("正在解析、抽三元组、建边……"):
+                seed_demo(store)
+            st.session_state.pop("seed_error", None)
+            st.rerun()
+
+    st.subheader("一、按主题自动检索（OpenAlex，免费）")
+    st.caption("系统自己去搜，搜到的每条都要过 Crossref 真伪校验；判为编造的当场丢弃。")
+    with st.form("auto_search"):
+        q = st.text_input("检索主题（英文效果更好）", value="Hainan gibbon habitat restoration")
+        c1, c2, c3 = st.columns(3)
+        lim = c1.slider("条数", 2, 10, 5)
+        fy = c2.number_input("起始年份（0 不限）", 0, 2100, 0, step=1)
+        dl = c3.checkbox("尝试下载开放获取全文", value=True)
+        go = st.form_submit_button("检索并校验")
+    if go:
+        with st.spinner("正在检索与校验……"):
+            res = search.harvest(q, lim, dl, int(fy) or None, store=store, log=lambda *_: None)
+        s = res["stats"]
+        st.success(f"候选 {s['candidates']} 条：通过 {s['verified']}，存疑 {s['suspicious']}，"
+                   f"判为编造 {s['hallucinated']}；下载全文 {s.get('downloaded', 0)}，"
+                   f"取不到全文 {s.get('download_failed', 0)}（已用摘要入库 {s.get('abstract_only', 0)}）")
+        for it in res.get("items", []):
+            icon = {"verified": "✅", "suspicious": "⚠️", "hallucinated": "❌",
+                    "network_failed": "📡"}.get(it["status"], "•")
+            st.markdown(f"{icon} **{it['title']}**（{it['year']}）　`{it['status']}`　"
+                        f"{it.get('reason') or ''}")
+            if it.get("note"):
+                st.caption(f"　{it['note']}")
+
+    st.divider()
+    st.subheader("二、手工上传文献")
+    st.caption("出版社反爬取不到全文的文献，由课题组自己发进来，走人工上传通道，单独标注。")
+    up = st.file_uploader("支持 PDF / TXT / MD", type=["pdf", "txt", "md"])
+    if up is not None:
+        dst = config.DOC_DIR / up.name
+        if st.button("解析并入库"):
+            dst.write_bytes(up.getbuffer())
+            result = verify.verify_uploaded_file(dst)
+            if result["status"] == "invalid":
+                st.error(f"文件不可用：{result['reason']}")
+            else:
+                doc_id = store.upsert_literature({
+                    "title": pathlib.Path(up.name).stem,
+                    "doi": "", "year": 0, "source": "user_upload",
+                    "verify_status": result["status"],
+                    "verify_reason": result["reason"],
+                    "path": str(dst), "file_hash": result.get("file_hash"),
+                })
+                st.success(f"已入库，编号 {doc_id}，正文 {result.get('char_count')} 字符")
+
+    st.divider()
+    st.subheader("三、按 DOI / 标题登记")
+    with st.form("manual_lit"):
+        title = st.text_input("标题")
+        c1, c2 = st.columns(2)
+        doi = c1.text_input("DOI（可空）")
+        year = c2.number_input("年份（可空填 0）", min_value=0, max_value=2100, value=0, step=1)
+        submitted = st.form_submit_button("校验并登记")
+    if submitted and title.strip():
+        result = verify.verify_literature({"title": title, "doi": doi, "year": int(year)})
+        st.markdown(f"**判定：{result['status']}** — {result.get('reason')}")
+        if result["status"] in ("verified", "suspicious", "network_failed"):
+            store.upsert_literature({
+                "title": title, "doi": doi, "year": int(year), "source": "auto_search",
+                "verify_status": result["status"], "verify_reason": result.get("reason"),
+                "title_sim": result.get("title_sim"),
+            })
+
+    st.divider()
+    st.subheader("四、文献列表")
+    for lit in store.list_literature():
+        badge = {"verified": "已核实", "user_uploaded": "人工上传",
+                 "suspicious": "待复核", "hallucinated": "判为编造",
+                 "network_failed": "网络失败", "pending": "未校验"}.get(
+            lit["verify_status"], lit["verify_status"])
+        mark = "有正文" if lit.get("path") else "仅题录"
+        st.markdown(f"- **{lit['title']}**（{badge}·{mark}）　编号 `{lit['doc_id']}`　"
+                    f"{lit.get('verify_reason') or ''}")
+
+    st.divider()
+    st.subheader("五、运行抽取流水线")
+    docs = [x["doc_id"] for x in store.list_literature()
+            if x["verify_status"] in ("verified", "user_uploaded") and x.get("path")]
+    st.caption(f"有正文、可抽取的文献 {len(docs)} 篇（没有正文的只登记题录，不参与抽取）")
+    if st.button("开始流水线", type="primary", disabled=not docs):
+        res = pipeline.run_pipeline(docs, store=store, llm=client)
+        st.session_state["run_id"] = res["run_id"]
+        st.success(f"运行编号 {res['run_id']}")
+        for stage, cnt in res["summary"].items():
+            st.markdown(f"- {stage}：{'失败' if cnt < 0 else cnt}")
+
+    if st.session_state.get("run_id"):
+        st.subheader("运行日志")
+        for log in store.list_logs(st.session_state["run_id"]):
+            st.markdown(f"- `{log['stage']}` {log['status']}　{log.get('detail') or ''}　"
+                        f"数量 {log.get('cnt')}")
+
+    if st.button("按当前证据重建关系边"):
+        n = pipeline.rebuild_edges(store)
+        st.success(f"已按当前被采信的强证据重建 {n} 条关系边")
+
+
+# ================================================================== 第二页
+elif page == "图谱审核":
+    st.header("证据审核与冲突裁决")
+    st.caption("采信 = 这条证据被人工认可；驳回 = 永久排除并留痕。"
+               "只有 L1 强证据会物化成关系边，采信一条 L2 证据不会把它抬成结论。")
+
+    claims = store.list_claims(status="pending") + store.list_claims(status="conflict")
+    if not claims:
+        st.success("没有待审的证据。")
+    for c in claims[:80]:
+        title = f"{c['s_name']} —{ontology.REL_LABEL.get(c['rel'], c['rel'])}→ {c['o_name']}"
+        with st.expander(f"{title}　置信度 {c['confidence']}　{c['evidence_level']}　{c['review_status']}"):
+            lit = store.get_literature(c.get("doc_id", "")) or {}
+            st.markdown(f"**来源**：{lit.get('title') or '未知'}　第 {c.get('page')} 段")
+            st.markdown(f"**原文**：「{c.get('quote')}」")
+            if c.get("reject_reason"):
+                st.warning(c["reject_reason"])
+            c1, c2 = st.columns(2)
+            if c1.button("采信", key=f"ok_{c['claim_id']}"):
+                store.set_claim_status(c["claim_id"], "expert_approved")
+                store.add_expert_edit({"claim_id": c["claim_id"], "action": "approve",
+                                       "reviewer": "课题组成员", "reason": "人工复核通过"})
+                pipeline.rebuild_edges(store)
+                st.rerun()
+            if c2.button("驳回", key=f"no_{c['claim_id']}"):
+                store.set_claim_status(c["claim_id"], "expert_rejected", "专家驳回")
+                store.add_expert_edit({"claim_id": c["claim_id"], "action": "reject",
+                                       "reviewer": "课题组成员", "old_value": c["o_name"],
+                                       "reason": "专家驳回"})
+                st.rerun()
+
+            with st.form(key=f"ovr_{c['claim_id']}"):
+                st.caption("改值：模型抽错了就自己改，改完自动采纳并留痕")
+                os_, orel, oo = st.columns(3)
+                n_s = os_.text_input("主语", value=c["s_name"], key=f"ns_{c['claim_id']}")
+                n_rel = orel.selectbox("关系", list(ontology.RELATIONS),
+                                       index=list(ontology.RELATIONS).index(c["rel"])
+                                       if c["rel"] in ontology.RELATIONS else 0,
+                                       key=f"nr_{c['claim_id']}")
+                n_o = oo.text_input("宾语", value=c["o_name"], key=f"no2_{c['claim_id']}")
+                reason = st.text_input("改值理由（必填）", key=f"rs_{c['claim_id']}")
+                if st.form_submit_button("改并采纳"):
+                    try:
+                        expert.override_claim(store, c["claim_id"], n_s, n_rel, n_o, reason)
+                        st.success("已改值并采纳，关系边已重建")
+                        st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
+
+    st.divider()
+    st.subheader("冲突裁决：数值区间先做一次机器判断")
+    conflicts = store.list_claims(status="conflict")
+    notes = expert.conflict_notes(conflicts)
+    if not notes:
+        st.caption("当前没有单值关系冲突。")
+    for n in notes:
+        st.markdown(f"**{n['subject']} —{n['rel_label']}→** 共有 {len(n['claims'])} 条取值")
+        for p in n["pairs"]:
+            st.markdown(f"- 「{p['a']}」 vs 「{p['b']}」：{p['verdict']}，{p['note']}")
+        for cl in n["claims"]:
+            st.caption(f"　证据 {cl['claim_id']}　取值 {cl['object']}　置信度 {cl['confidence']}")
+
+    st.divider()
+    st.subheader("知识层关系边")
+    edges = store.list_edges()
+    if not edges:
+        st.info("还没有被采信的关系。跑完流水线后这里会显示。")
+    for e in edges[:100]:
+        st.markdown(f"- {e['s_name']} —{ontology.REL_LABEL.get(e['rel'], e['rel'])}→ {e['o_name']}"
+                    f"　置信度 {round(float(e['confidence']), 2)}　证据 {len(e.get('claim_ids', []))} 条")
+
+    st.divider()
+    st.subheader("专家修改留痕")
+    edits = store.list_expert_edits()
+    if not edits:
+        st.caption("暂无")
+    for ed in edits[:40]:
+        st.markdown(f"- `{ed['ts']}` {ed['action']}　证据 {ed['claim_id']}　"
+                    f"{ed.get('reason') or ''}　操作人 {ed.get('reviewer')}")
+
+
+# ================================================================== 第三页
+elif page == "决策报告":
+    st.header("决策报告")
+    st.caption("监测数据按阈值触发问题，去知识图谱取措施，过三道校验，再过认知陷阱判据，才出报告。")
+
+    st.subheader("一、监测数据")
+    up = st.file_uploader("CSV（字段模板见 data/sample_survey.csv）", type=["csv"])
+    csv_path = None
+    use_demo = False
+    if up is not None:
+        csv_path = config.DATA_DIR / up.name
+        csv_path.write_bytes(up.getbuffer())
+    else:
+        use_demo = st.checkbox("使用内置样例数据", value=True)
+        demo = config.DATA_DIR / "sample_survey.csv"
+        if use_demo and demo.exists():
+            csv_path = demo
+
+    proposed: list[str] = []
+    surveys, errors = [], []
+    if csv_path:
+        surveys, errors = survey_mod.load_survey_csv(csv_path)
+    elif use_demo:
+        # 云端解包目录里没有数据文件时，直接用代码里内嵌的三个斑块
+        surveys = DEMO_SURVEYS
+        st.caption("当前用的是代码内置的三个斑块（BWL-01 确实退化 / BWL-02 本来达标 / BWL-03 海拔错配）")
+    if csv_path or use_demo:
+        if errors:
+            st.error("字段校验未通过：")
+            for e in errors[:20]:
+                st.markdown(f"- {e}")
+        if surveys:
+            patch = st.selectbox("选择斑块", [s["patch_id"] for s in surveys])
+            chosen = next(s for s in surveys if s["patch_id"] == patch)
+            st.markdown(f"- 郁闭度 {chosen['canopy_cover_pct']}%　海拔 {chosen['elevation_m']} m　"
+                        f"隔离度 {chosen['patch_isolation_km']} km")
+            st.markdown(f"- 榕属密度 {chosen['fig_density_per_ha']} 株每公顷　"
+                        f"群体数 {chosen['group_count']}　人为干扰指数 {chosen['human_disturbance_index']}")
+            st.markdown("**专家方案复核（可不填）**：把现成方案放进来，让判据说一句该不该做。")
+            proposed = st.multiselect("拟实施措施", list(traps.MEASURE_PRECONDITION.keys()), default=[])
+
+            if st.button("生成决策报告", type="primary"):
+                store.add_survey(chosen)
+                run_id = pipeline.new_run_id()
+                rpt = report.assemble(store, chosen, client, run_id, proposed=proposed)
+                st.session_state["rpt"] = rpt
+                st.session_state["rpt_path"] = report.save_report(rpt["markdown"], run_id)
+
+    rpt = st.session_state.get("rpt")
+    if rpt:
+        st.divider()
+        st.subheader("二、三道校验结果")
+        for m in rpt["formal"]:
+            st.success(f"正式措施：{m['measure']}　针对「{'、'.join(m['problem_labels'])}」")
+        for m in rpt["reference"]:
+            st.warning(f"参考意见：{m['measure']}　未通过：" + "；".join(m.get("fail_reasons", [])))
+
+        st.divider()
+        st.subheader("三、认知陷阱筛查")
+        if rpt.get("traps"):
+            for a in rpt["traps"]:
+                st.error(f"【{a['code']}｜{a['severity']}】{a['title']}\n\n"
+                         f"数据依据：{a['evidence']}\n\n处理建议：{a['action']}")
+        else:
+            st.info("未命中任何认知陷阱：本斑块确实存在退化，措施与问题对应。")
+
+        st.divider()
+        st.subheader("四、报告正文")
+        st.markdown(rpt["markdown"])
+        path = st.session_state.get("rpt_path")
+        if path:
+            st.download_button("下载 Markdown 报告",
+                               data=pathlib.Path(path).read_text(encoding="utf-8"),
+                               file_name=pathlib.Path(path).name,
+                               mime="text/markdown")
+
+
+# ================================================================== 第四页
+else:
+    st.header("评测自检")
+    st.caption("论文里要写清楚系统到底准不准。这一页的数字可以直接放进'系统测试'章节。")
+
+    st.subheader("一、抽取质量（对人工标注基准集）")
+    if st.button("运行评测", type="primary"):
+        with st.spinner("正在比对……"):
+            m = eval_extraction.evaluate(store=store, verbose=False)
+        c1, c2, c3, c4 = st.columns(4)
+        c1.metric("准确率", f"{m['precision']:.3f}")
+        c2.metric("召回率", f"{m['recall']:.3f}")
+        c3.metric("F1", f"{m['f1']:.3f}")
+        c4.metric("引文可定位率", f"{m['quote_rate'] * 100:.1f}%")
+        st.markdown(f"命中 {m['tp']}　错抽 {m['fp']}　漏抽 {m['fn']}　反例正确排除 {m['tn']}")
+        st.caption("基准集：data/gold_triples.csv，每行都写明依据原文句子，任何人可重算")
+
+    st.divider()
+    st.subheader("二、判据自检（合成数据，不花模型费用）")
+    if st.button("跑判据用例"):
+        s_ok = {"patch_id": "T-OK", "canopy_cover_pct": 88.0, "fig_density_per_ha": 6.5,
+                "patch_isolation_km": 1.0, "human_disturbance_index": 0.2,
+                "elevation_m": 950.0, "annual_rain_mm": 2100.0, "group_count": 6.0}
+        a1 = traps.scan(s_ok, [{"measure": "封山育林"}, {"measure": "食源植物补植"}], [])
+        s_edge = {"patch_id": "T-EDGE", "canopy_cover_pct": 58.0, "fig_density_per_ha": 3.2,
+                  "patch_isolation_km": 1.5, "human_disturbance_index": 0.3,
+                  "elevation_m": 800.0, "annual_rain_mm": 2000.0, "group_count": 4.0}
+        a2 = traps.scan(s_edge, [{"measure": "封山育林"}],
+                        [{"code": "canopy_deficit", "label": "郁闭度不足",
+                          "indicator": "canopy_cover_pct", "value": 58.0,
+                          "threshold": 60.0, "op": "<"}])
+        st.markdown("**达标斑块 + 工程方案**：")
+        for a in a1:
+            st.error(f"{a['code']} {a['title']}｜{a['evidence']}")
+        st.markdown("**边缘指标斑块**：")
+        for a in a2:
+            st.warning(f"{a['code']} {a['title']}｜{a['evidence']}")
+
+    st.divider()
+    st.subheader("三、本体与三道校验说明")
+    st.markdown(
+        "- 第一道：文献真伪。Crossref 与 OpenAlex 双源比对，判为编造的不入库；\n"
+        "- 第二道：关系可信度。引文必须能在原文逐字定位，再按弱化词与章节做置信度分级；\n"
+        "- 第三道：输出可靠性。证据关、适宜性关、事实关三关全过才算正式措施；\n"
+        "- 判据层：认知陷阱筛查，拦住\"本来不差却花钱\"的方案。")

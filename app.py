@@ -344,6 +344,8 @@ if page == "文献管理":
                         failed.append(t)
                 prog.progress(min(1.0, (start + len(chunk)) / max(1, len(titles))),
                               text=f"已翻 {start + len(chunk)}/{len(titles)} 条")
+                if hasattr(store, "flush_now"):
+                    store.flush_now()    # 每批落一次盘：云端调模型慢，中途断线也不丢已翻的
             if hasattr(store, "flush_now"):
                 store.flush_now()        # 先写回云端再重跑，否则会话一断这批中文名就丢了
             prog.empty()

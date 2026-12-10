@@ -86,6 +86,17 @@ class Neo4jStore:
         rows = self._run(f"MATCH (l:{L('Literature')} {{doc_id:$id}}) RETURN l{{.*}} AS l", id=doc_id)
         return rows[0]["l"] if rows else None
 
+    def find_literature(self, doi: str = "", title: str = "", file_hash: str = ""):
+        """与 SQLiteStore.find_literature 同口径：指纹 > DOI > 标题。"""
+        for l in self.list_literature():
+            if file_hash and l.get("file_hash") == file_hash:
+                return l
+            if doi and (l.get("doi") or "").lower() == doi.strip().lower():
+                return l
+            if title and (l.get("title") or "") == title.strip():
+                return l
+        return None
+
     def list_literature(self, status: str | None = None):
         if status:
             rows = self._run(f"MATCH (l:{L('Literature')} {{verify_status:$s}}) "
@@ -145,7 +156,7 @@ class Neo4jStore:
         rows = self._run(f"MATCH (c:{L('Claim')} {{claim_id:$id}}) RETURN c{{.*}} AS c", id=claim_id)
         return rows[0]["c"] if rows else None
 
-    def list_claims(self, status=None, level=None, run_id=None):
+    def list_claims(self, status=None, level=None, run_id=None, doc_id=None):
         conds, params = [], {}
         if status:
             conds.append("c.review_status=$status"); params["status"] = status
@@ -153,6 +164,8 @@ class Neo4jStore:
             conds.append("c.evidence_level=$level"); params["level"] = level
         if run_id:
             conds.append("c.run_id=$run_id"); params["run_id"] = run_id
+        if doc_id:
+            conds.append("c.doc_id=$doc_id"); params["doc_id"] = doc_id
         where = (" WHERE " + " AND ".join(conds)) if conds else ""
         rows = self._run(f"MATCH (c:{L('Claim')}){where} RETURN c{{.*}} AS c "
                          "ORDER BY c.confidence DESC, c.created_at DESC", **params)

@@ -208,6 +208,40 @@ def t_english_weak_words():
                 f"无弱化词 -> {c3}/{l3}；命中词 {hits}")
 
 
+def t_duplicate_literature_detected():
+    """同一个文件再传一次，必须能按文件指纹认出来。"""
+    store = _temp_store()
+    doc_id = _prepare(store)
+    lit = store.get_literature(doc_id)
+    by_hash = store.find_literature(file_hash=lit["file_hash"])
+    by_title = store.find_literature(title=DEMO_TITLE)
+    by_doi = store.find_literature(doi="10.1111/1749-4877.12684")
+    ok = (by_hash and by_hash["doc_id"] == doc_id
+          and by_title and by_title["doc_id"] == doc_id and by_doi is None)
+    return ok, f"按指纹找到={bool(by_hash)}，按标题找到={bool(by_title)}，按不存在的 DOI 找到={bool(by_doi)}"
+
+
+def t_pipeline_skips_processed_doc():
+    """已抽过的文献再跑一次，默认跳过；强制重抽也不会把同一条证据复制成两份。
+
+    证据编号由"文献 + 段落 + 主语 + 关系 + 宾语"算出来，同一个事实永远是同一个编号，
+    重抽只会更新运行编号，不会覆盖已经打好的分数，也不会新增一行。
+    """
+    store = _temp_store()
+    doc_id = _prepare(store)
+    pipeline.run_pipeline([doc_id], run_id="dup_run", store=store, llm=llm_mod.get_llm())
+    before = store.stats()["claim"]
+    second = pipeline.run_pipeline([doc_id], store=store, llm=llm_mod.get_llm())
+    after_skip = store.stats()["claim"]
+    third = pipeline.run_pipeline([doc_id], store=store, llm=llm_mod.get_llm(), force=True)
+    after_force = store.stats()["claim"]
+    ok = (len(second["skipped_docs"]) == 1 and not second["summary"]
+          and before == after_skip and after_force == after_skip
+          and third["summary"].get("EXTRACT", 0) > 0)
+    return ok, (f"首次 {before} 条；重复跑跳过 {len(second['skipped_docs'])} 篇、证据 {after_skip} 条（不变）；"
+                f"强制重抽后 {after_force} 条（仍不重复）")
+
+
 def t_expert_reject_changes_report():
     store = _temp_store()
     doc_id = _prepare(store)
@@ -363,6 +397,8 @@ CASES = [
     ("层级：上下级行政区归并", t_hierarchy_merges_ancestor),
     ("层级：不同维度不判冲突", t_conflict_respects_dimension),
     ("第二道：英文弱化词识别", t_english_weak_words),
+    ("重复：同一文件按指纹识别", t_duplicate_literature_detected),
+    ("重复：已抽文献默认跳过", t_pipeline_skips_processed_doc),
     ("流水线：专家驳回改变报告", t_expert_reject_changes_report),
     ("第三道：适宜性拦截", t_suitability_gate),
     ("监测数据：字段校验", t_survey_field_validation),

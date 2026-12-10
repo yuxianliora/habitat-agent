@@ -94,6 +94,28 @@ class SQLiteStore:
             row = c.execute("SELECT * FROM literature WHERE doc_id=?", (doc_id,)).fetchone()
         return dict(row) if row else None
 
+    def find_literature(self, doi: str = "", title: str = "", file_hash: str = "") -> dict | None:
+        """按文件指纹 / DOI / 标题找已有文献，用于重复提示。
+
+        优先级就是可靠程度：同一个文件内容一定同一篇；DOI 是文献身份证；
+        标题完全一致只能算"很可能是同一篇"，由调用方决定怎么提示。
+        """
+        with self._conn() as c:
+            if file_hash:
+                row = c.execute("SELECT * FROM literature WHERE file_hash=?", (file_hash,)).fetchone()
+                if row:
+                    return dict(row)
+            if doi:
+                row = c.execute("SELECT * FROM literature WHERE lower(doi)=lower(?)",
+                                (doi.strip(),)).fetchone()
+                if row:
+                    return dict(row)
+            if title:
+                row = c.execute("SELECT * FROM literature WHERE title=?", (title.strip(),)).fetchone()
+                if row:
+                    return dict(row)
+        return None
+
     def list_literature(self, status: str | None = None) -> list[dict]:
         sql = "SELECT * FROM literature"
         args: tuple = ()
@@ -151,7 +173,7 @@ class SQLiteStore:
         return dict(row) if row else None
 
     def list_claims(self, status: str | None = None, level: str | None = None,
-                    run_id: str | None = None) -> list[dict]:
+                    run_id: str | None = None, doc_id: str | None = None) -> list[dict]:
         sql, args, conds = "SELECT * FROM claim", [], []
         if status:
             conds.append("review_status=?"); args.append(status)
@@ -159,6 +181,8 @@ class SQLiteStore:
             conds.append("evidence_level=?"); args.append(level)
         if run_id:
             conds.append("run_id=?"); args.append(run_id)
+        if doc_id:
+            conds.append("doc_id=?"); args.append(doc_id)
         if conds:
             sql += " WHERE " + " AND ".join(conds)
         with self._conn() as c:

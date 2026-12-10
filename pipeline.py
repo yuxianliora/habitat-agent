@@ -204,12 +204,32 @@ STAGE_FN = {
 # ------------------------------------------------------------------ 调度
 
 def run_pipeline(doc_ids: list[str], run_id: str | None = None,
-                 store=None, llm=None, resume: bool = True) -> dict:
+                 store=None, llm=None, resume: bool = True, force: bool = False) -> dict:
     store = store or graph.get_store()
     llm = llm or llm_mod.get_llm()
     run_id = run_id or new_run_id()
+
+    # 重复喂同一篇：默认跳过，并且明确列出跳过了哪些。
+    # 断点续跑只认"同一次运行"，换一个运行编号照样会把同一篇再抽一遍，
+    # 于是同一个事实会在证据层出现两份，审核量翻倍，所以必须在这里挡。
+    skipped: list[dict] = []
+    resuming_same_run = resume and store.is_done(run_id, "EXTRACT")
+    if not force and not resuming_same_run:
+        fresh = []
+        for did in doc_ids:
+            if store.list_claims(doc_id=did):
+                lit = store.get_literature(did) or {}
+                skipped.append({"doc_id": did, "title": lit.get("title") or did})
+            else:
+                fresh.append(did)
+        doc_ids = fresh
+
     ctx = {"store": store, "llm": llm, "doc_ids": doc_ids, "run_id": run_id}
     summary: dict[str, int] = {}
+    if not doc_ids:
+        store.log_stage(run_id, "INGEST", "skipped",
+                        f"{len(skipped)} 篇文献都已抽取过，本次没有新文献，未重复抽取")
+        return {"run_id": run_id, "summary": summary, "store": store, "skipped_docs": skipped}
 
     for stage in STAGES:
         if stage == "REPORT_CHECK":
@@ -226,7 +246,7 @@ def run_pipeline(doc_ids: list[str], run_id: str | None = None,
             store.log_stage(run_id, stage, "failed", f"{type(e).__name__}: {e}")
             summary[stage] = -1
             break
-    return {"run_id": run_id, "summary": summary, "store": store}
+    return {"run_id": run_id, "summary": summary, "store": store, "skipped_docs": skipped}
 
 
 def rebuild_edges(store=None) -> int:

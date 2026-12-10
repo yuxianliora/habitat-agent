@@ -152,6 +152,16 @@ def harvest(query: str, limit: int = 10, download: bool = False,
             continue
 
         path, fail_reason = None, ""
+        # 重复提示：这篇已经在库里就不要再下载、再登记一遍，但要明确告诉用户跳过了
+        existing = store.find_literature(doi=c["doi"], title=c["title"])
+        if existing:
+            stats["duplicate"] = stats.get("duplicate", 0) + 1
+            item["duplicate_of"] = existing["doc_id"]
+            item["note"] = f"库里已有（{existing['doc_id']}），跳过，不重复入库"
+            items.append(item)
+            log(f"    跳过：库里已有这篇，编号 {existing['doc_id']}")
+            continue
+
         if download and status == "verified":
             name = (c["doi"].replace("/", "_") or "auto") + ".pdf"
             dest = pathlib.Path(config.DOC_DIR) / name
@@ -186,6 +196,7 @@ def harvest(query: str, limit: int = 10, download: bool = False,
 
     log(f"结果：候选 {stats['candidates']}，通过 {stats['verified']}，"
         f"存疑 {stats['suspicious']}，判为编造 {stats['hallucinated']}，"
+        f"重复跳过 {stats.get('duplicate', 0)}，"
         f"下载 {stats['downloaded']}，取不到全文 {stats.get('download_failed', 0)}")
     return {"stats": stats, "doc_ids": accepted, "candidates": cands, "items": items}
 

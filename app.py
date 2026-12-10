@@ -183,7 +183,8 @@ if page == "文献管理":
             res = search.harvest(q, lim, dl, int(fy) or None, store=store, log=lambda *_: None)
         s = res["stats"]
         st.success(f"候选 {s['candidates']} 条：通过 {s['verified']}，存疑 {s['suspicious']}，"
-                   f"判为编造 {s['hallucinated']}；下载全文 {s.get('downloaded', 0)}，"
+                   f"判为编造 {s['hallucinated']}；库里已有、跳过 {s.get('duplicate', 0)}；"
+                   f"下载全文 {s.get('downloaded', 0)}，"
                    f"取不到全文 {s.get('download_failed', 0)}（已用摘要入库 {s.get('abstract_only', 0)}）")
         for it in res.get("items", []):
             icon = {"verified": "✅", "suspicious": "⚠️", "hallucinated": "❌",
@@ -205,14 +206,29 @@ if page == "文献管理":
             if result["status"] == "invalid":
                 st.error(f"文件不可用：{result['reason']}")
             else:
-                doc_id = store.upsert_literature({
-                    "title": pathlib.Path(up.name).stem,
-                    "doi": "", "year": 0, "source": "user_upload",
-                    "verify_status": result["status"],
-                    "verify_reason": result["reason"],
-                    "path": str(dst), "file_hash": result.get("file_hash"),
-                })
-                st.success(f"已入库，编号 {doc_id}，正文 {result.get('char_count')} 字符")
+                same_file = store.find_literature(file_hash=result.get("file_hash") or "")
+                if same_file:
+                    st.info(
+                        f"这个文件之前传过，内容一模一样，**没有重复入库**。\n\n"
+                        f"已有文献：{same_file['title']}（编号 {same_file['doc_id']}，"
+                        f"入库时判定 {same_file['verify_status']}）。"
+                        "想重新抽它的关系，到下面「开始流水线」即可，不用再传一次。")
+                else:
+                    same_title = store.find_literature(title=pathlib.Path(up.name).stem)
+                    if same_title:
+                        st.warning(
+                            f"注意：库里已经有一篇同名文献《{same_title['title']}》"
+                            f"（编号 {same_title['doc_id']}），但文件内容不同。"
+                            "如果这只是同一篇的另一个版本，这次可以不用传；"
+                            "确实不同（例如修订版、不同译本），再往下入库。")
+                    doc_id = store.upsert_literature({
+                        "title": pathlib.Path(up.name).stem,
+                        "doi": "", "year": 0, "source": "user_upload",
+                        "verify_status": result["status"],
+                        "verify_reason": result["reason"],
+                        "path": str(dst), "file_hash": result.get("file_hash"),
+                    })
+                    st.success(f"已入库，编号 {doc_id}，正文 {result.get('char_count')} 字符")
 
     st.divider()
     st.subheader("三、按 DOI / 标题登记")
@@ -223,14 +239,19 @@ if page == "文献管理":
         year = c2.number_input("年份（可空填 0）", min_value=0, max_value=2100, value=0, step=1)
         submitted = st.form_submit_button("校验并登记")
     if submitted and title.strip():
-        result = verify.verify_literature({"title": title, "doi": doi, "year": int(year)})
-        st.markdown(f"**判定：{result['status']}** — {result.get('reason')}")
-        if result["status"] in ("verified", "suspicious", "network_failed"):
-            store.upsert_literature({
-                "title": title, "doi": doi, "year": int(year), "source": "auto_search",
-                "verify_status": result["status"], "verify_reason": result.get("reason"),
-                "title_sim": result.get("title_sim"),
-            })
+        existed = store.find_literature(doi=doi, title=title)
+        if existed:
+            st.info(f"这篇已经在库里了（编号 {existed['doc_id']}，判定 {existed['verify_status']}），"
+                    "不用重复登记。")
+        else:
+            result = verify.verify_literature({"title": title, "doi": doi, "year": int(year)})
+            st.markdown(f"**判定：{result['status']}** — {result.get('reason')}")
+            if result["status"] in ("verified", "suspicious", "network_failed"):
+                store.upsert_literature({
+                    "title": title, "doi": doi, "year": int(year), "source": "auto_search",
+                    "verify_status": result["status"], "verify_reason": result.get("reason"),
+                    "title_sim": result.get("title_sim"),
+                })
 
     st.divider()
     st.subheader("四、文献列表")
@@ -248,10 +269,18 @@ if page == "文献管理":
     docs = [x["doc_id"] for x in store.list_literature()
             if x["verify_status"] in ("verified", "user_uploaded") and x.get("path")]
     st.caption(f"有正文、可抽取的文献 {len(docs)} 篇（没有正文的只登记题录，不参与抽取）")
+    force = st.checkbox("强制重新抽取已抽过的文献（会产生重复证据，只有换过文献内容才勾）", value=False)
     if st.button("开始流水线", type="primary", disabled=not docs):
-        res = pipeline.run_pipeline(docs, store=store, llm=client)
+        res = pipeline.run_pipeline(docs, store=store, llm=client, force=force)
         st.session_state["run_id"] = res["run_id"]
         st.success(f"运行编号 {res['run_id']}")
+        if res.get("skipped_docs"):
+            st.warning("这 " + str(len(res["skipped_docs"])) +
+                       " 篇之前已经抽过，本次跳过、没有重复抽取：" +
+                       "；".join(x["title"] for x in res["skipped_docs"]) +
+                       "。确实要重抽，勾上面的「强制重新抽取」。")
+        if not res["summary"] and not res.get("skipped_docs"):
+            st.info("没有可抽取的新文献。")
         for stage, cnt in res["summary"].items():
             st.markdown(f"- {stage}：{'失败' if cnt < 0 else cnt}")
 

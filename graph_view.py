@@ -204,9 +204,9 @@ def _layout(nodes: list[dict], edges: list[dict], width: float = 1080, height: f
                     dx, dy, d2 = rnd.uniform(-1, 1), rnd.uniform(-1, 1), 1e-3
                 d = math.sqrt(d2)
                 # 只在挨太近时排斥，远了不管，免得整图被斥力撑开
-                if d > 0.78:
+                if d > 1.02:
                     continue
-                rep = min(k * k / max(d, 0.08), 0.30) * (1 - d / 0.78)
+                rep = min(k * k / max(d, 0.08), 0.30) * (1 - d / 1.02)
                 force[u][0] += dx / d * rep; force[u][1] += dy / d * rep
                 force[v][0] -= dx / d * rep; force[v][1] -= dy / d * rep
         for e in edges:
@@ -215,7 +215,7 @@ def _layout(nodes: list[dict], edges: list[dict], width: float = 1080, height: f
             a, b = pos[e["s"]], pos[e["o"]]
             dx, dy = a[0] - b[0], a[1] - b[1]
             d = math.hypot(dx, dy) or 1e-3
-            att = max(0.0, d - 0.62) * 0.5
+            att = max(0.0, d - 1.05) * 0.45
             force[e["s"]][0] -= dx / d * att; force[e["s"]][1] -= dy / d * att
             force[e["o"]][0] += dx / d * att; force[e["o"]][1] += dy / d * att
         for u in idx:
@@ -248,7 +248,7 @@ def _layout(nodes: list[dict], edges: list[dict], width: float = 1080, height: f
     elif n <= 12:
         s_target = 150.0
     elif n <= 30:
-        s_target = 86.0
+        s_target = 100.0
     elif n <= 90:
         s_target = 62.0
     elif n <= 220:

@@ -106,7 +106,13 @@ def seed_demo(store) -> str:
 
 @st.cache_resource
 def bootstrap():
-    store = graph.get_store()
+    try:
+        store = graph.get_store()
+    except Exception as exc:  # noqa: BLE001
+        # 云端图数据库连不上（地址错、密码错、配额满）不能让整个页面白屏，
+        # 退回临时文件库照常演示，同时把原因挂在侧栏，别假装连上了。
+        st.session_state["db_error"] = str(exc)
+        store = graph.SQLiteStore(str(config.SQLITE_PATH))
     if store.list_literature():
         return store
     try:
@@ -124,8 +130,11 @@ st.sidebar.title("生境修复智能体")
 page = st.sidebar.radio("功能", ["文献管理", "图谱审核", "决策报告", "评测自检"])
 st.sidebar.caption(f"存储后端：{store.backend}　抽取模式：{client.mode}")
 st.sidebar.caption(ontology.describe())
-if IS_CLOUD:
-    st.sidebar.caption("云端演示模式：图数据库用文件库替代，数据重启后重置")
+st.sidebar.caption(config.describe())
+if IS_CLOUD and not config.IS_REMOTE_GRAPH:
+    st.sidebar.warning("数据不持久：云端现在用临时文件库，重启即清空。长期使用请在 Secrets 里配 NEO4J_URI / NEO4J_USER / NEO4J_PASSWORD。")
+if st.session_state.get("db_error"):
+    st.sidebar.error(f"持久库连接失败，已退回临时库：{st.session_state['db_error'][:120]}")
 
 stats = store.stats()
 st.sidebar.markdown(

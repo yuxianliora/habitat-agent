@@ -99,3 +99,25 @@ if _secrets:
     LLM_BASE_URL = _pick("HABITAT_LLM_BASE_URL", "LLM_BASE_URL", LLM_BASE_URL)
     LLM_API_KEY = _pick("HABITAT_LLM_API_KEY", "LLM_API_KEY", LLM_API_KEY)
     LLM_MODEL = _pick("HABITAT_LLM_MODEL", "LLM_MODEL", LLM_MODEL)
+
+
+# ---------------------------------------------------------------- 后端自动判定
+# 配了"非本机"的图数据库地址且给了密码，就默认走图数据库——这是长期使用的常态。
+# 本机地址（localhost/127.0.0.1）保持 sqlite，免得本地跑测试时误连本机 Neo4j。
+_LOCAL_HOSTS = ("localhost", "127.0.0.1", "0.0.0.0")
+_uri_text = str(NEO4J_URI or "")
+_remote_graph = (not any(h in _uri_text for h in _LOCAL_HOSTS)) and bool(NEO4J_PASSWORD)
+if _remote_graph and str(GRAPH_BACKEND).lower() in ("", "auto", "sqlite"):
+    GRAPH_BACKEND = "neo4j"
+
+IS_REMOTE_GRAPH = _remote_graph and str(GRAPH_BACKEND).lower() == "neo4j"
+
+
+def describe() -> str:
+    """给界面用的一句话：现在存在哪，重启会不会丢。"""
+    if str(GRAPH_BACKEND).lower() == "neo4j":
+        if IS_REMOTE_GRAPH:
+            return f"存储：云端图数据库（{_uri_text}，前缀 {NEO4J_LABEL_PREFIX or '无'}）｜重启不丢"
+        return "存储：本机图数据库（本机持久，云端连不到）"
+    return "存储：文件库（云端重启即清空，本机存在 data/db）"
+

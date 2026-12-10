@@ -326,37 +326,45 @@ if page == "文献管理":
         c1, c2 = st.columns([1, 3])
         if c1.button(f"补中文名（{len(missing)} 篇）"):
             titles = [l["title"] for l in missing]
-            got, failed = 0, []
+            got, failed, errs = 0, [], []
             batch = 8
             prog = st.progress(0.0, text="正在翻译标题……")
             for start in range(0, len(titles), batch):
                 chunk = titles[start:start + batch]
-                zh = search.translate_titles(chunk)
+                zh, err = search.translate_titles_dbg(chunk)
+                if err:
+                    errs.append(f"第 {start // batch + 1} 批：{err}")
                 for j, t in enumerate(chunk):
                     i = start + j
                     if j in zh:
-                        if hasattr(store, "set_title_zh"):
-                            store.set_title_zh(missing[i]["doc_id"], zh[j])
-                        else:
-                            store.upsert_literature(dict(missing[i], title_zh=zh[j]))
-                        got += 1
+                        try:
+                            if hasattr(store, "set_title_zh"):
+                                store.set_title_zh(missing[i]["doc_id"], zh[j])
+                            else:
+                                store.upsert_literature(dict(missing[i], title_zh=zh[j]))
+                            got += 1
+                        except Exception as e:      # noqa: BLE001
+                            errs.append(f"写库失败：{type(e).__name__}: {e}")
                     else:
                         failed.append(t)
                 prog.progress(min(1.0, (start + len(chunk)) / max(1, len(titles))),
                               text=f"已翻 {start + len(chunk)}/{len(titles)} 条")
                 if hasattr(store, "flush_now"):
                     store.flush_now()    # 每批落一次盘：云端调模型慢，中途断线也不丢已翻的
-            if hasattr(store, "flush_now"):
-                store.flush_now()        # 先写回云端再重跑，否则会话一断这批中文名就丢了
             prog.empty()
             if got:
-                st.success(f"补上 {got} 篇中文名" +
-                           (f"，{len(failed)} 篇没翻出来（模型没返回，可以再点一次）" if failed else "") +
-                           f"（分 {(len(titles) - 1) // batch + 1} 批调用模型）")
+                st.success(f"补上 {got} 篇中文名" + (f"，{len(failed)} 篇没翻出来" if failed else ""))
+                if errs:
+                    with st.expander("有报错，点开看"):
+                        for e in errs[:6]:
+                            st.text(e)
                 st.rerun()
             else:
-                st.error("一条都没翻出来：模型没返回结果。看侧栏「哪些操作花钱？」里的调用次数有没有增加——"
-                         "没增加就是模型没连上，增加了但这里还是空，就再点一次。")
+                st.error("一条都没翻出来。下面写了原因，对照侧栏「哪些操作花钱？」看调用次数有没有增加。")
+                for e in errs[:6]:
+                    st.code(e)
+                if not errs:
+                    st.caption("没有报错但也没结果，再点一次试试。")
         c2.caption("这些是早先入库的文献，还没有中文标题。点一下补上，每 8 篇调 1 次模型。")
     for lit in lits:
         badge = {"verified": "已核实", "user_uploaded": "人工上传",

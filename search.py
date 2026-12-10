@@ -140,19 +140,20 @@ _ZH_SYSTEM = """你是学术文献标题翻译助手。把用户给的英文论�
 输出格式：{"translations":[{"i":0,"zh":"中文标题"},{"i":1,"zh":"中文标题"}]}"""
 
 
-def translate_titles(titles: list[str]) -> dict[int, str]:
-    """把一批英文标题翻成中文，一次模型调用搞定整批。
-
-    翻译失败不影响入库，只是列表里少个中文名，所以这里吞掉所有异常。
-    """
+def translate_titles_dbg(titles: list[str]) -> tuple[dict[int, str], str]:
+    """同 translate_titles，但把失败原因一起返回，方便页面上直接告诉用户。"""
     if not titles:
-        return {}
+        return {}, ""
     try:
         import llm
+        if llm.get_llm().mode != "openai":
+            return {}, f"当前抽取模式是 {llm.get_llm().mode}，没配模型就不翻译"
         user = "标题列表：\n" + "\n".join(f"{i}. {t}" for i, t in enumerate(titles))
         data = llm.json_chat(_ZH_SYSTEM, user, max_tokens=120 + 90 * len(titles))
-    except Exception:
-        return {}
+    except Exception as e:  # noqa: BLE001
+        return {}, f"{type(e).__name__}: {e}"
+    if not isinstance(data, dict) or not data.get("translations"):
+        return {}, f"模型返回里没有 translations 字段：{str(data)[:160]}"
     out: dict[int, str] = {}
     for it in (data.get("translations") or []):
         try:
@@ -162,7 +163,15 @@ def translate_titles(titles: list[str]) -> dict[int, str]:
             continue
         if zh:
             out[i] = zh
-    return out
+    return out, "" if out else "解析后一条都没拿到"
+
+
+def translate_titles(titles: list[str]) -> dict[int, str]:
+    """把一批英文标题翻成中文，一次模型调用搞定整批。
+
+    翻译失败不影响入库，只是列表里少个中文名，所以这里吞掉异常。
+    """
+    return translate_titles_dbg(titles)[0]
 
 
 def harvest(query: str, limit: int = 10, download: bool = False,

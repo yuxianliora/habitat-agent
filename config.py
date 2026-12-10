@@ -112,6 +112,11 @@ if _remote_graph and str(GRAPH_BACKEND).lower() in ("", "auto", "sqlite"):
 
 IS_REMOTE_GRAPH = _remote_graph and str(GRAPH_BACKEND).lower() == "neo4j"
 
+# 快照持久化：给 SQLite 工作库配一个云端保险柜（Postgres），重启自动取回。
+PERSIST_URL = (os.getenv("HABITAT_PERSIST_URL") or _secrets.get("PERSIST_URL")
+               or os.getenv("DATABASE_URL") or "")
+PERSIST_ON = bool(PERSIST_URL) and str(GRAPH_BACKEND).lower() != "neo4j"
+
 
 def describe() -> str:
     """给界面用的一句话：现在存在哪，重启会不会丢。"""
@@ -119,5 +124,7 @@ def describe() -> str:
         if IS_REMOTE_GRAPH:
             return f"存储：云端图数据库（{_uri_text}，前缀 {NEO4J_LABEL_PREFIX or '无'}）｜重启不丢"
         return "存储：本机图数据库（本机持久，云端连不到）"
+    if PERSIST_ON:
+        return "存储：文件库 + 云端快照｜写入即回存，重启自动还原"
     return "存储：文件库（云端重启即清空，本机存在 data/db）"
 

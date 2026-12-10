@@ -48,27 +48,27 @@ python backup.py --keep 14             # 整库备份
 
 Neo4j：`E:\neo4j\start.cmd` 启动，bolt 7687，标签前缀 `HR_`。云端没有本机库，自动退回 SQLite。
 
-## 长期使用：把数据放到云端图库
+## 长期使用：数据不随重启消失
 
-云端应用的文件系统是临时的，重启就清空。要长期积累文献和证据，配一个云端 Neo4j（AuraDB Free 即可），只要三个值：
+云端应用的文件系统是临时的，重启就清空。本项目走"快照式持久化"：库仍然是轻快的 SQLite，但每次写入后把 `data/db/habitat.db` ＋ `data/docs/`（上传的原文）打包成一包，存进云端 Postgres 的一个 `bytea` 字段；下次启动先取回、再开库。好处是不用把整层 SQL 改写成 Postgres 方言，行为和本地完全一致。
+
+只配一个值（Neon 免费层就够，永久免费、按需唤醒）：
 
 ```toml
 # Streamlit 应用 → Settings → Secrets
-NEO4J_URI = "neo4j+s://xxxxxxxx.databases.neo4j.io"
-NEO4J_USER = "neo4j"
-NEO4J_PASSWORD = "xxxxxxxxxxxx"
-NEO4J_LABEL_PREFIX = "HR_"
+PERSIST_URL = "postgresql://user:password@host/dbname?sslmode=require"
 ```
 
-配好之后 `config.py` 会自动判定走图数据库（地址不是本机且给了密码就切），侧栏显示"存储：云端图数据库（…）｜重启不丢"，黄色警告消失。地址填错或密码错，界面不会白屏，会退回临时库并把失败原因写在侧栏。
+也可以放环境变量 `HABITAT_PERSIST_URL`。配好后侧栏显示"存储：文件库 + 云端快照｜写入即回存，重启自动还原"，黄色警告消失。
 
-验收别只看网页上"显示出来了"，跑一次：
+几个工程上的取舍，写下来免得后面误会：
 
-```powershell
-python persist_check.py
-```
+- 上传是节流的：两次落盘最少隔 3 秒，批量灌 20 条不会把云端打 20 次。
+- 拉取是保守的：本地已有库就不覆盖，只有新容器（本地库不存在）才还原，防止把当次刚跑的数据冲掉。
+- 报告（`data/reports`）不进快照，它能从证据重算；日志同理。
+- 云端 Postgres 挂了不会让页面白屏，只是这一轮写不进去，侧栏会挂原因。
 
-它写入一条探针、换新连接再读回来，等价于重启后的读取。输出"持久化可用"才算真持久。
+验收：`python persist_check.py` 写一条探针、换新连接读回来，等价于重启后的读取。图数据库方案（Neo4j）同样可用，见 `persist_check.py --backend neo4j`。
 
 ## 当前实测数字
 
@@ -79,7 +79,6 @@ python persist_check.py
 
 ## 已知限制
 
-- 云端演示库是 SQLite，重启清空；真项目请接本机 Neo4j 或托管库。
+- 若已配置 `PERSIST_URL`，云端就不再是"重启清空"，快照会把库和原文一并带回。
 - 出版社普遍 403，拿不到全文的文献只能按"摘要级证据（上限 L2）"入库，系统不假装成功。
-- 云端代码通过临时 CDN 下载，链接失效首屏会报"代码包下载失败"。永久化办法：把源码直接上传进 GitHub 仓库。
 - 抽取质量取决于模型；mock 模式只验证流程，不产出真实结论。

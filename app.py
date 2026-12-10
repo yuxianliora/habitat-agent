@@ -198,7 +198,9 @@ if page == "文献管理":
             st.rerun()
 
     st.subheader("一、按主题自动检索（OpenAlex，免费）")
-    st.caption("系统自己去搜，搜到的每条都要过 Crossref 真伪校验；判为编造的当场丢弃。")
+    st.caption("系统自己去搜，搜到的每条都要过 Crossref 真伪校验；判为编造的当场丢弃。"
+               "同一个检索词的第 1 页永远是同一批，所以这里会自动往后翻页，"
+               "把库里已有的跳过，直到凑够你要的条数或者翻完为止。")
     with st.form("auto_search"):
         q = st.text_input("检索主题（英文效果更好）", value="Hainan gibbon habitat restoration")
         c1, c2, c3 = st.columns(3)
@@ -210,10 +212,14 @@ if page == "文献管理":
         with st.spinner("正在检索与校验……"):
             res = search.harvest(q, lim, dl, int(fy) or None, store=store, log=lambda *_: None)
         s = res["stats"]
-        st.success(f"候选 {s['candidates']} 条：通过 {s['verified']}，存疑 {s['suspicious']}，"
-                   f"判为编造 {s['hallucinated']}；库里已有、跳过 {s.get('duplicate', 0)}；"
-                   f"下载全文 {s.get('downloaded', 0)}，"
-                   f"取不到全文 {s.get('download_failed', 0)}（已用摘要入库 {s.get('abstract_only', 0)}）")
+        st.success(
+            f"翻了 {s['pages']} 页、扫过 {s['scanned']} 条，其中库里已有 {s['duplicate']} 条跳过；"
+            f"新候选 {s['candidates']} 条：通过 {s['verified']}，存疑 {s['suspicious']}，"
+            f"判为编造 {s['hallucinated']}；下载全文 {s['downloaded']}，"
+            f"取不到全文 {s['download_failed']}（已用摘要入库 {s['abstract_only']}）")
+        if s["candidates"] == 0:
+            st.info("这个主题在 OpenAlex 里能翻到的都进库了。换一个检索词，或者把起始年份调早／把"
+                    "「尝试下载开放获取全文」关掉再搜，都会捞到另一批。")
         for it in res.get("items", []):
             icon = {"verified": "✅", "suspicious": "⚠️", "hallucinated": "❌",
                     "network_failed": "📡"}.get(it["status"], "•")

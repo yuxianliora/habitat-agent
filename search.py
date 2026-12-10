@@ -40,8 +40,13 @@ def _abstract_from_inverted(inv: dict | None) -> str:
 
 
 def search_works(query: str, limit: int = 10, from_year: int | None = None,
-                 only_open_access: bool = True) -> list[dict]:
-    """按主题检索，返回候选清单。"""
+                 only_open_access: bool = True, page: int = 1,
+                 per_page: int | None = None) -> list[dict]:
+    """按主题检索，返回候选清单。
+
+    page 从 1 开始，用来往后翻：同一个检索词第 1 页永远是同一批，
+    第 2、3 页才是新的，所以想持续拿到没见过的文献就得翻页。
+    """
     filters = []
     if from_year:
         filters.append(f"from_publication_date:{from_year}-01-01")
@@ -49,7 +54,8 @@ def search_works(query: str, limit: int = 10, from_year: int | None = None,
         filters.append("is_oa:true")
     params = {
         "search": query,
-        "per-page": str(max(1, min(limit, 25))),
+        "per-page": str(per_page or max(1, min(limit, 25))),
+        "page": str(max(1, page)),
         "select": "id,doi,title,publication_year,authorships,open_access,"
                   "best_oa_location,primary_location,cited_by_count,abstract_inverted_index",
     }
@@ -124,21 +130,60 @@ def download_pdf(url: str, dest: pathlib.Path, max_mb: int = 25) -> tuple[pathli
 
 
 def harvest(query: str, limit: int = 10, download: bool = False,
-            from_year: int | None = None, store=None, log=print) -> dict:
+            from_year: int | None = None, store=None, log=print,
+            start_page: int = 1, max_pages: int = 6,
+            per_page: int = 25) -> dict:
     """检索 + 校验 + 可选下载，返回汇总。
 
+    同一个检索词的第一页结果永远相同，所以这里会一直往后翻页，
+    把"库里已经有"的跳过，直到凑够 limit 篇新文献或翻页穷尽为止。
     只有校验通过的条目才会被登记进库；判为编造的直接拒收。
     """
     import graph
     store = store or graph.get_store()
-    cands = search_works(query, limit=limit, from_year=from_year)
-    log(f"OpenAlex 返回 {len(cands)} 条候选")
-    stats = {"candidates": len(cands), "verified": 0, "suspicious": 0,
-             "hallucinated": 0, "network_failed": 0, "downloaded": 0}
+    stats = {"candidates": 0, "scanned": 0, "pages": 0, "verified": 0,
+             "suspicious": 0, "hallucinated": 0, "network_failed": 0,
+             "downloaded": 0, "download_failed": 0, "abstract_only": 0,
+             "duplicate": 0}
     accepted: list[str] = []
     items: list[dict] = []
+    dups: list[dict] = []
 
-    for c in cands:
+    # 第一步：翻页，捞出没入库过的新候选
+    fresh: list[dict] = []
+    seen: set[str] = set()
+    for p in range(max(1, start_page), max(1, start_page) + max(1, max_pages)):
+        batch = search_works(query, limit=per_page, from_year=from_year,
+                             page=p, per_page=per_page)
+        stats["pages"] += 1
+        if not batch:
+            log(f"第 {p} 页没有更多结果，停止翻页")
+            break
+        stats["scanned"] += len(batch)
+        log(f"第 {p} 页返回 {len(batch)} 条")
+        for c in batch:
+            key = (c["doi"].lower() or c["title"].lower().strip())
+            if key in seen:
+                continue
+            seen.add(key)
+            existing = store.find_literature(doi=c["doi"], title=c["title"])
+            if existing:
+                stats["duplicate"] += 1
+                dups.append({"title": c["title"], "year": c["year"], "doi": c["doi"],
+                             "status": "duplicate", "duplicate_of": existing["doc_id"],
+                             "note": f"库里已有（{existing['doc_id']}），跳过，不重复入库"})
+                continue
+            fresh.append(c)
+            if len(fresh) >= limit:
+                break
+        if len(fresh) >= limit:
+            break
+    stats["candidates"] = len(fresh)
+    log(f"扫过 {stats['scanned']} 条，跳过库里已有 {stats['duplicate']} 条，"
+        f"新候选 {len(fresh)} 条")
+
+    # 第二步：逐条校验真伪，通过的下载并入库
+    for c in fresh:
         v = verify.verify_literature({"title": c["title"], "doi": c["doi"], "year": c["year"]})
         status = v["status"]
         stats[status] = stats.get(status, 0) + 1
@@ -152,15 +197,6 @@ def harvest(query: str, limit: int = 10, download: bool = False,
             continue
 
         path, fail_reason = None, ""
-        # 重复提示：这篇已经在库里就不要再下载、再登记一遍，但要明确告诉用户跳过了
-        existing = store.find_literature(doi=c["doi"], title=c["title"])
-        if existing:
-            stats["duplicate"] = stats.get("duplicate", 0) + 1
-            item["duplicate_of"] = existing["doc_id"]
-            item["note"] = f"库里已有（{existing['doc_id']}），跳过，不重复入库"
-            items.append(item)
-            log(f"    跳过：库里已有这篇，编号 {existing['doc_id']}")
-            continue
 
         if download and status == "verified":
             name = (c["doi"].replace("/", "_") or "auto") + ".pdf"
@@ -194,11 +230,13 @@ def harvest(query: str, limit: int = 10, download: bool = False,
         item["note"] = fail_reason or ("已下载全文" if path and str(path).endswith(".pdf") else "")
         items.append(item)
 
-    log(f"结果：候选 {stats['candidates']}，通过 {stats['verified']}，"
-        f"存疑 {stats['suspicious']}，判为编造 {stats['hallucinated']}，"
-        f"重复跳过 {stats.get('duplicate', 0)}，"
-        f"下载 {stats['downloaded']}，取不到全文 {stats.get('download_failed', 0)}")
-    return {"stats": stats, "doc_ids": accepted, "candidates": cands, "items": items}
+    items.extend(dups)
+
+    log(f"结果：扫过 {stats['scanned']} 条（{stats['pages']} 页），新候选 {stats['candidates']}，"
+        f"通过 {stats['verified']}，存疑 {stats['suspicious']}，判为编造 {stats['hallucinated']}，"
+        f"重复跳过 {stats['duplicate']}，下载 {stats['downloaded']}，"
+        f"取不到全文 {stats['download_failed']}")
+    return {"stats": stats, "doc_ids": accepted, "candidates": fresh, "items": items}
 
 
 if __name__ == "__main__":

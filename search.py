@@ -129,10 +129,46 @@ def download_pdf(url: str, dest: pathlib.Path, max_mb: int = 25) -> tuple[pathli
         return None, f"网络失败：{e}"
 
 
+_ZH_SYSTEM = """你是学术文献标题翻译助手。把用户给的英文论文标题逐条译成简洁、准确的中文标题。
+要求：
+1) 物种中文名用通行叫法（Hainan gibbon→海南长臂猿，Nomascus hainanus→海南长臂猿）；
+2) 地名用通行中文（Hainan→海南，Bawangling→霸王岭）；
+3) 专业术语用国内文献常用译法（canopy cover→郁闭度，habitat restoration→生境修复，
+   food plant→食源植物，corridor→廊道，home range→家域）；
+4) 不保留参考文献编号、期刊名；
+5) 只输出 JSON，不要任何解释。
+输出格式：{"translations":[{"i":0,"zh":"中文标题"},{"i":1,"zh":"中文标题"}]}"""
+
+
+def translate_titles(titles: list[str]) -> dict[int, str]:
+    """把一批英文标题翻成中文，一次模型调用搞定整批。
+
+    翻译失败不影响入库，只是列表里少个中文名，所以这里吞掉所有异常。
+    """
+    if not titles:
+        return {}
+    try:
+        import llm
+        user = "标题列表：\n" + "\n".join(f"{i}. {t}" for i, t in enumerate(titles))
+        data = llm.json_chat(_ZH_SYSTEM, user, max_tokens=120 + 90 * len(titles))
+    except Exception:
+        return {}
+    out: dict[int, str] = {}
+    for it in (data.get("translations") or []):
+        try:
+            i = int(it.get("i"))
+            zh = (it.get("zh") or "").strip()
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if zh:
+            out[i] = zh
+    return out
+
+
 def harvest(query: str, limit: int = 10, download: bool = False,
             from_year: int | None = None, store=None, log=print,
             start_page: int = 1, max_pages: int = 6,
-            per_page: int = 25) -> dict:
+            per_page: int = 25, translate: bool = True) -> dict:
     """检索 + 校验 + 可选下载，返回汇总。
 
     同一个检索词的第一页结果永远相同，所以这里会一直往后翻页，
@@ -182,12 +218,20 @@ def harvest(query: str, limit: int = 10, download: bool = False,
     log(f"扫过 {stats['scanned']} 条，跳过库里已有 {stats['duplicate']} 条，"
         f"新候选 {len(fresh)} 条")
 
-    # 第二步：逐条校验真伪，通过的下载并入库
-    for c in fresh:
+    # 第二步：把这批新标题翻成中文（一次调用），失败就不翻译，不影响入库
+    zh_map: dict[int, str] = {}
+    if translate and fresh:
+        zh_map = translate_titles([c["title"] for c in fresh])
+        stats["translated"] = len(zh_map)
+        log(f"标题翻译：{len(zh_map)}/{len(fresh)} 条拿到中文名")
+
+    # 第三步：逐条校验真伪，通过的下载并入库
+    for idx, c in enumerate(fresh):
         v = verify.verify_literature({"title": c["title"], "doi": c["doi"], "year": c["year"]})
         status = v["status"]
         stats[status] = stats.get(status, 0) + 1
-        item = {"title": c["title"], "year": c["year"], "doi": c["doi"],
+        item = {"title": c["title"], "title_zh": zh_map.get(idx, ""),
+                "year": c["year"], "doi": c["doi"],
                 "status": status, "reason": v.get("reason"),
                 "title_sim": v.get("title_sim"), "path": "", "note": ""}
         log(f"  [{status}] {c['title'][:60]}（{c['year']}）" + (f" 相似度 {v.get('title_sim')}" if v.get("title_sim") else ""))
@@ -219,7 +263,8 @@ def harvest(query: str, limit: int = 10, download: bool = False,
                     log(f"    已入库摘要（摘要级证据，证据强度上限 L2）")
 
         doc_id = store.upsert_literature({
-            "title": c["title"], "doi": c["doi"], "year": c["year"],
+            "title": c["title"], "title_zh": zh_map.get(idx, ""),
+            "doi": c["doi"], "year": c["year"],
             "source": "auto_search", "verify_status": status,
             "verify_reason": v.get("reason"), "title_sim": v.get("title_sim"),
             "path": str(path) if path else None,

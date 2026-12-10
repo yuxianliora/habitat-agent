@@ -211,22 +211,35 @@ if page == "文献管理":
     if go:
         with st.spinner("正在检索与校验……"):
             res = search.harvest(q, lim, dl, int(fy) or None, store=store, log=lambda *_: None)
-        s = res["stats"]
-        st.success(
-            f"翻了 {s['pages']} 页、扫过 {s['scanned']} 条，其中库里已有 {s['duplicate']} 条跳过；"
-            f"新候选 {s['candidates']} 条：通过 {s['verified']}，存疑 {s['suspicious']}，"
-            f"判为编造 {s['hallucinated']}；下载全文 {s['downloaded']}，"
-            f"取不到全文 {s['download_failed']}（已用摘要入库 {s['abstract_only']}）")
-        if s["candidates"] == 0:
-            st.info("这个主题在 OpenAlex 里能翻到的都进库了。换一个检索词，或者把起始年份调早／把"
-                    "「尝试下载开放获取全文」关掉再搜，都会捞到另一批。")
-        for it in res.get("items", []):
-            icon = {"verified": "✅", "suspicious": "⚠️", "hallucinated": "❌",
-                    "network_failed": "📡"}.get(it["status"], "•")
-            st.markdown(f"{icon} **{it['title']}**（{it['year']}）　`{it['status']}`　"
-                        f"{it.get('reason') or ''}")
-            if it.get("note"):
-                st.caption(f"　{it['note']}")
+        st.session_state["last_harvest"] = {"query": q, "stats": res["stats"],
+                                            "items": res["items"]}
+        st.rerun()
+
+    last = st.session_state.get("last_harvest")
+    if last:
+        s, its = last["stats"], last["items"]
+        new_items = [i for i in its if i.get("doc_id")]
+        st.markdown(f"**本轮检索结果**　主题：{last['query']}")
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("翻了几页", s.get("pages", 0))
+        m2.metric("扫过多少条", s.get("scanned", 0))
+        m3.metric("库里已有·跳过", s.get("duplicate", 0))
+        m4.metric("本轮新进库", len(new_items))
+        if not new_items:
+            st.info("**这一轮一条新文献都没检索到。**\n\n"
+                    "这里只显示新进来的，所以空着就代表 OpenAlex 里这个主题能翻到的都已经在库里了。"
+                    "换一个检索词，或者把起始年份调早、把「尝试下载开放获取全文」取消勾选再搜，会捞到另一批。")
+        else:
+            st.success(f"本轮新进库 {len(new_items)} 篇，都已通过真伪校验。")
+            for it in new_items:
+                title = it.get("title_zh") or it["title"]
+                st.markdown(f"✅ **{title}**（{it['year']}）")
+                if it.get("title_zh"):
+                    st.caption(f"　英文原标题：{it['title']}")
+                bits = [it.get("reason") or "", it.get("note") or ""]
+                tail = "　".join(x for x in bits if x)
+                if tail:
+                    st.caption(f"　{tail}")
 
     st.divider()
     st.subheader("二、手工上传文献")
@@ -234,35 +247,50 @@ if page == "文献管理":
     up = st.file_uploader("支持 PDF / TXT / MD", type=["pdf", "txt", "md"])
     if up is not None:
         dst = config.DOC_DIR / up.name
+        # 先落成临时文件：确认不是重复文献之后再改名，避免把库里已有的正文覆盖掉
+        tmp = dst.with_name(f"{dst.stem}.__upload__{dst.suffix}")
         if st.button("解析并入库"):
-            dst.write_bytes(up.getbuffer())
-            result = verify.verify_uploaded_file(dst)
+            tmp.write_bytes(up.getbuffer())
+            result = verify.verify_uploaded_file(tmp)
             if result["status"] == "invalid":
+                tmp.unlink(missing_ok=True)
                 st.error(f"文件不可用：{result['reason']}")
             else:
                 same_file = store.find_literature(file_hash=result.get("file_hash") or "")
                 if same_file:
+                    tmp.unlink(missing_ok=True)
                     st.info(
-                        f"这个文件之前传过，内容一模一样，**没有重复入库**。\n\n"
-                        f"已有文献：{same_file['title']}（编号 {same_file['doc_id']}，"
-                        f"入库时判定 {same_file['verify_status']}）。"
-                        "想重新抽它的关系，到下面「开始流水线」即可，不用再传一次。")
+                        "**这个文件之前传过，内容一模一样，没有重复入库。**\n\n"
+                        f"库里那条：{same_file.get('title_zh') or same_file['title']}"
+                        f"（编号 {same_file['doc_id']}，入库时判定 {same_file['verify_status']}）。\n\n"
+                        "想重新抽它的关系，到下面「开始流水线」跑一次即可，不用再传文件。")
                 else:
-                    same_title = store.find_literature(title=pathlib.Path(up.name).stem)
-                    if same_title:
-                        st.warning(
-                            f"注意：库里已经有一篇同名文献《{same_title['title']}》"
-                            f"（编号 {same_title['doc_id']}），但文件内容不同。"
-                            "如果这只是同一篇的另一个版本，这次可以不用传；"
-                            "确实不同（例如修订版、不同译本），再往下入库。")
-                    doc_id = store.upsert_literature({
-                        "title": pathlib.Path(up.name).stem,
-                        "doi": "", "year": 0, "source": "user_upload",
-                        "verify_status": result["status"],
-                        "verify_reason": result["reason"],
-                        "path": str(dst), "file_hash": result.get("file_hash"),
-                    })
-                    st.success(f"已入库，编号 {doc_id}，正文 {result.get('char_count')} 字符")
+                    guess = verify.guess_title(result.get("text") or "")
+                    dup = store.find_literature_fuzzy(guess) if guess else None
+                    if dup:
+                        tmp.unlink(missing_ok=True)
+                        st.info(
+                            "**这篇之前已经入库了，没有再存一遍。**\n\n"
+                            f"库里那条：{dup.get('title_zh') or dup['title']}"
+                            f"（编号 {dup['doc_id']}，判定 {dup['verify_status']}）。\n\n"
+                            "想重新抽它的关系，到下面「开始流水线」跑一次即可，不用再传文件。")
+                    else:
+                        same_title = store.find_literature(title=pathlib.Path(up.name).stem)
+                        if same_title:
+                            st.warning(
+                                f"注意：库里已经有一篇同名文献《{same_title['title']}》"
+                                f"（编号 {same_title['doc_id']}），但文件内容不同。"
+                                "如果这只是同一篇的另一个版本，这次可以不用传；"
+                                "确实不同（例如修订版、不同译本），再往下入库。")
+                        tmp.replace(dst)
+                        doc_id = store.upsert_literature({
+                            "title": pathlib.Path(up.name).stem,
+                            "doi": "", "year": 0, "source": "user_upload",
+                            "verify_status": result["status"],
+                            "verify_reason": result["reason"],
+                            "path": str(dst), "file_hash": result.get("file_hash"),
+                        })
+                        st.success(f"已入库，编号 {doc_id}，正文 {result.get('char_count')} 字符")
 
     st.divider()
     st.subheader("三、按 DOI / 标题登记")
@@ -273,10 +301,11 @@ if page == "文献管理":
         year = c2.number_input("年份（可空填 0）", min_value=0, max_value=2100, value=0, step=1)
         submitted = st.form_submit_button("校验并登记")
     if submitted and title.strip():
-        existed = store.find_literature(doi=doi, title=title)
+        existed = (store.find_literature(doi=doi, title=title)
+                   or store.find_literature_fuzzy(title))
         if existed:
-            st.info(f"这篇已经在库里了（编号 {existed['doc_id']}，判定 {existed['verify_status']}），"
-                    "不用重复登记。")
+            st.info(f"这篇已经在库里了：{existed.get('title_zh') or existed['title']}"
+                    f"（编号 {existed['doc_id']}，判定 {existed['verify_status']}），不用重复登记。")
         else:
             result = verify.verify_literature({"title": title, "doi": doi, "year": int(year)})
             st.markdown(f"**判定：{result['status']}** — {result.get('reason')}")
@@ -289,13 +318,32 @@ if page == "文献管理":
 
     st.divider()
     st.subheader("四、文献列表")
-    for lit in store.list_literature():
+    lits = store.list_literature()
+    missing = [l for l in lits if not (l.get("title_zh") or "")]
+    if missing:
+        c1, c2 = st.columns([1, 3])
+        if c1.button(f"补中文名（{len(missing)} 篇）", disabled=False):
+            zh = search.translate_titles([l["title"] for l in missing])
+            got = 0
+            for i, l in enumerate(missing):
+                if i in zh:
+                    if hasattr(store, "set_title_zh"):
+                        store.set_title_zh(l["doc_id"], zh[i])
+                    else:
+                        store.upsert_literature(dict(l, title_zh=zh[i]))
+                    got += 1
+            st.success(f"补上 {got} 篇中文名（这次花了 1 次模型调用）")
+            st.rerun()
+        c2.caption("这些是早先入库的文献，还没有中文标题。点一下补上，整批只调 1 次模型。")
+    for lit in lits:
         badge = {"verified": "已核实", "user_uploaded": "人工上传",
                  "suspicious": "待复核", "hallucinated": "判为编造",
                  "network_failed": "网络失败", "pending": "未校验"}.get(
             lit["verify_status"], lit["verify_status"])
         mark = "有正文" if lit.get("path") else "仅题录"
-        st.markdown(f"- **{lit['title']}**（{badge}·{mark}）　编号 `{lit['doc_id']}`　"
+        zh = lit.get("title_zh") or ""
+        head = f"**{zh}**　{lit['title']}" if zh else f"**{lit['title']}**"
+        st.markdown(f"- {head}（{badge}·{mark}）　编号 `{lit['doc_id']}`　"
                     f"{lit.get('verify_reason') or ''}")
 
     st.divider()

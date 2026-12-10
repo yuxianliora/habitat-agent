@@ -172,6 +172,16 @@ def read_document_text(path: str | Path) -> str:
     return p.read_text(encoding="utf-8", errors="ignore")
 
 
+def guess_title(text: str) -> str:
+    """从正文头部猜标题：论文标题通常是前十几行里最长的那一行。
+
+    只用来查重，不准也没关系——判重还要过相似度阈值。
+    """
+    lines = [l.strip() for l in (text or "").splitlines()]
+    cand = [l for l in lines[:15] if 12 <= len(l) <= 220]
+    return max(cand, key=len) if cand else ""
+
+
 def verify_uploaded_file(path: str | Path) -> dict:
     """人工上传文献的可用性校验：能不能解析、正文够不够长、内容是否重复。"""
     p = Path(path)

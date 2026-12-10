@@ -446,6 +446,38 @@ def t_graph_includes_pending():
                 f"只画已采信 {only['stats']['edges']} 条")
 
 
+def t_title_zh_kept():
+    """中文标题：能单独改写，且后续 upsert 不会把它清空。"""
+    store = _temp_store()
+    doc_id = store.upsert_literature({"title": "Effects of ecological factors on food plants",
+                                      "source": "auto_search", "verify_status": "verified"})
+    store.set_title_zh(doc_id, "生态因子对食源植物的影响")
+    first = store.get_literature(doc_id).get("title_zh")
+    # 再登记一次（模拟重新检索命中同一条），没有带中文名，旧中文名必须还在
+    store.upsert_literature({"doc_id": doc_id, "title": "Effects of ecological factors on food plants",
+                             "source": "auto_search", "verify_status": "verified"})
+    second = store.get_literature(doc_id).get("title_zh")
+    ok = first == "生态因子对食源植物的影响" and second == first
+    return ok, f"写入后={first}　重登记后={second}"
+
+
+def t_upload_duplicate_fuzzy():
+    """人工上传查重：同一篇换了文件名再传，靠标题相似度也要认出来。"""
+    store = _temp_store()
+    real_title = "Habitat restoration is the greatest challenge for population recovery of Hainan gibbons"
+    doc = store.upsert_literature({"title": real_title, "source": "user_upload",
+                                   "verify_status": "user_uploaded", "path": "x"})
+    # 换文件名、内容略改（哈希不同），标题基本一致
+    text = real_title + "\n\n" + DEMO_TEXT
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="habitat_dup_")) / "另一个文件名.txt"
+    tmp.write_text(text, encoding="utf-8")
+    guess = verify.guess_title(text)
+    by_hash = store.find_literature(file_hash=verify.file_sha256(tmp))
+    hit = store.find_literature_fuzzy(guess)
+    ok = by_hash is None and hit is not None and hit["doc_id"] == doc
+    return ok, f"按哈希={bool(by_hash)}　猜出的标题={guess[:40]}　按标题相似={bool(hit)}"
+
+
 CASES = [
     ("本体：拒绝不存在的关系", t_ontology_reject_fake_relation),    ("本体：拒绝定义域不符", t_ontology_reject_wrong_domain),
     ("本体：放行合法三元组", t_ontology_accept_normal),
@@ -477,6 +509,8 @@ CASES = [
     ("图谱问答：认出实体并给出依据", t_ask_retrieval),
     ("图谱问答：无关问题不硬答", t_ask_refuses_offtopic),
     ("知识图谱：待审证据也上图", t_graph_includes_pending),
+    ("文献：中文标题不被覆盖", t_title_zh_kept),
+    ("文献：换名再传也能认出重复", t_upload_duplicate_fuzzy),
 ]
 
 if __name__ == "__main__":

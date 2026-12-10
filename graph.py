@@ -30,7 +30,7 @@ def _norm(prefix: str, *parts: str) -> str:
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS literature(
-  doc_id TEXT PRIMARY KEY, title TEXT, doi TEXT, year INTEGER, source TEXT,
+  doc_id TEXT PRIMARY KEY, title TEXT, title_zh TEXT, doi TEXT, year INTEGER, source TEXT,
   verify_status TEXT, verify_reason TEXT, path TEXT, file_hash TEXT,
   title_sim REAL, created_at TEXT);
 CREATE TABLE IF NOT EXISTS chunk(
@@ -67,6 +67,15 @@ class SQLiteStore:
         self.path = str(path or config.SQLITE_PATH)
         with self._conn() as c:
             c.executescript(_SCHEMA)
+            self._migrate(c)
+
+    @staticmethod
+    def _migrate(c: sqlite3.Connection) -> None:
+        """老库补字段。SQLite 的 CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，
+        所以新字段必须在这里 ALTER 一次；重复执行无害。"""
+        cols = {r[1] for r in c.execute("PRAGMA table_info(literature)")}
+        if "title_zh" not in cols:
+            c.execute("ALTER TABLE literature ADD COLUMN title_zh TEXT")
 
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=15)
@@ -77,17 +86,48 @@ class SQLiteStore:
     def upsert_literature(self, doc: dict) -> str:
         doc_id = doc.get("doc_id") or _norm("doc", doc.get("file_hash") or doc.get("title", ""))
         with self._conn() as c:
-            c.execute("""INSERT INTO literature(doc_id,title,doi,year,source,verify_status,
+            c.execute("""INSERT INTO literature(doc_id,title,title_zh,doi,year,source,verify_status,
                        verify_reason,path,file_hash,title_sim,created_at)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(doc_id) DO UPDATE SET
                        verify_status=excluded.verify_status, verify_reason=excluded.verify_reason,
-                       title_sim=excluded.title_sim, path=excluded.path""",
-                      (doc_id, doc.get("title"), doc.get("doi"), int(doc.get("year") or 0),
+                       title_sim=excluded.title_sim, path=excluded.path,
+                       title_zh=COALESCE(NULLIF(excluded.title_zh,''), literature.title_zh)""",
+                      (doc_id, doc.get("title"), doc.get("title_zh"), doc.get("doi"),
+                       int(doc.get("year") or 0),
                        doc.get("source", "auto_search"), doc.get("verify_status", "pending"),
                        doc.get("verify_reason"), doc.get("path"), doc.get("file_hash"),
                        float(doc.get("title_sim") or 0), _now()))
         return doc_id
+
+    def set_title_zh(self, doc_id: str, title_zh: str) -> None:
+        """只改中文标题，不碰其他字段。补翻译时用，避免把 path/reason 清空。"""
+        if not title_zh:
+            return
+        with self._conn() as c:
+            c.execute("UPDATE literature SET title_zh=? WHERE doc_id=?", (title_zh, doc_id))
+
+    def find_literature_fuzzy(self, title: str, threshold: float = 0.92) -> dict | None:
+        """标题相近就当同一篇。人工上传时常换文件名，靠文件名/哈希查重会漏。"""
+        if not title:
+            return None
+        from difflib import SequenceMatcher
+
+        def norm(s: str) -> str:
+            return " ".join("".join(ch.lower() if ch.isalnum() else " " for ch in s).split())
+
+        t = norm(title)
+        if not t:
+            return None
+        best, best_score = None, 0.0
+        for lit in self.list_literature():
+            for cand in (lit.get("title") or "", lit.get("title_zh") or ""):
+                if not cand:
+                    continue
+                score = SequenceMatcher(None, t, norm(cand)).ratio()
+                if score > best_score:
+                    best, best_score = lit, score
+        return best if best and best_score >= threshold else None
 
     def get_literature(self, doc_id: str) -> dict | None:
         with self._conn() as c:

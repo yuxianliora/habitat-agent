@@ -1,0 +1,13 @@
+doc_doi,s_name,rel,o_name,gold,note
+10.1111/1749-4877.12684,栖息地破碎化,THREATENS,海南长臂猿,1,原文 Habitat conversion and forest fragmentation ... reduced their geographical distribution by 95%
+10.1111/1749-4877.12684,海南长臂猿,DISTRIBUTED_IN,霸王岭,1,原文 distributed across 5 social groups in the Bawangling Branch
+10.1111/1749-4877.12684,海南长臂猿,DISTRIBUTED_IN,海南热带雨林国家公园,1,同句 Bawangling Branch of the Hainan Tropical Rainforest National Park
+10.1111/1749-4877.12684,廊道建设,RESTORES,栖息地,1,原文 establish ecological corridors to reconnect areas of suitable habitat
+10.1111/1749-4877.12684,隔离度,INDICATES,生境斑块,1,原文 habitat connectivity across the gibbon range is very low (less than 0.5)
+10.1016/j.gecco.2025.e03605,海南长臂猿,DISTRIBUTED_IN,山地雨林,1,原文 Groups A to D occupied tropical montane rainforests (800-1200 m)
+10.1016/j.gecco.2025.e03605,海南长臂猿,DISTRIBUTED_IN,低地雨林,1,原文 group E inhabited secondary lowland rainforests (500-700 m)
+10.1016/j.gecco.2025.e03605,食源植物补植,REQUIRES,榕属,1,原文 introducing climate-resilient species (e.g., Ficus spp.)
+10.1016/j.gecco.2025.e03605,食源植物补植,RESTORES,栖息地,?,原文 require further restoration in lower quality areas 未点名补植，属边界情况，不计分只记录
+10.1111/1749-4877.12684,巡护监测,MITIGATES,盗猎,0,反例：该摘要完全没提盗猎与巡护
+10.1111/1749-4877.12684,限制放牧,MITIGATES,放牧,0,反例：该摘要完全没提放牧
+10.1016/j.gecco.2025.e03605,栖息地破碎化,THREATENS,海南长臂猿,0,反例：该摘要焦点是食源植物分布，未断言破碎化威胁

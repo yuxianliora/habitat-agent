@@ -1,0 +1,4 @@
+patch_id,survey_date,region_id,patch_area_ha,canopy_cover_pct,elevation_m,slope_deg,patch_isolation_km,fig_density_per_ha,food_species_richness,group_count,individual_count,road_distance_m,human_disturbance_index,annual_rain_mm
+BWL-01,2026-11-15,霸王岭,320,52,780,22,4.5,1.2,4,2,9,80,0.72,1900
+BWL-02,2026-11-16,霸王岭,540,71,910,18,1.2,3.6,7,5,21,320,0.35,2050
+BWL-03,2026-11-17,霸王岭,180,48,1580,30,5.1,1.0,3,2,8,60,0.8,1750

@@ -321,6 +321,8 @@ if page == "文献管理":
     st.divider()
     st.subheader("四、文献列表")
     lits = store.list_literature()
+    if st.session_state.get("zh_probe"):
+        st.caption("自检：" + st.session_state["zh_probe"])
     missing = [l for l in lits if not (l.get("title_zh") or "")]
     if missing:
         c1, c2 = st.columns([1, 3])
@@ -343,6 +345,11 @@ if page == "文献管理":
                             else:
                                 store.upsert_literature(dict(missing[i], title_zh=zh[j]))
                             got += 1
+                            if st.session_state.get("zh_probe") is None:
+                                row = store.get_literature(missing[i]["doc_id"]) or {}
+                                st.session_state["zh_probe"] = (
+                                    f"写后读回：{missing[i]['doc_id']} → {row.get('title_zh')!r}；"
+                                    f"有 title_zh 字段={'title_zh' in row}")
                         except Exception as e:      # noqa: BLE001
                             errs.append(f"写库失败：{type(e).__name__}: {e}")
                     else:

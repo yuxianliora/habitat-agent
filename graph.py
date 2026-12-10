@@ -30,9 +30,11 @@ def _norm(prefix: str, *parts: str) -> str:
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS literature(
-  doc_id TEXT PRIMARY KEY, title TEXT, title_zh TEXT, doi TEXT, year INTEGER, source TEXT,
+  doc_id TEXT PRIMARY KEY, title TEXT, doi TEXT, year INTEGER, source TEXT,
   verify_status TEXT, verify_reason TEXT, path TEXT, file_hash TEXT,
   title_sim REAL, created_at TEXT);
+CREATE TABLE IF NOT EXISTS literature_title_zh(
+  doc_id TEXT PRIMARY KEY, title_zh TEXT);
 CREATE TABLE IF NOT EXISTS chunk(
   chunk_id TEXT PRIMARY KEY, doc_id TEXT, page INTEGER, seq INTEGER, section TEXT, text TEXT);
 CREATE TABLE IF NOT EXISTS claim(
@@ -60,6 +62,10 @@ CREATE INDEX IF NOT EXISTS idx_claim_run ON claim(run_id);
 """
 
 
+_LIT_SELECT = ("SELECT l.*, z.title_zh AS title_zh FROM literature l "
+               "LEFT JOIN literature_title_zh z ON z.doc_id = l.doc_id")
+
+
 class SQLiteStore:
     backend = "sqlite"
 
@@ -67,15 +73,6 @@ class SQLiteStore:
         self.path = str(path or config.SQLITE_PATH)
         with self._conn() as c:
             c.executescript(_SCHEMA)
-            self._migrate(c)
-
-    @staticmethod
-    def _migrate(c: sqlite3.Connection) -> None:
-        """老库补字段。SQLite 的 CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，
-        所以新字段必须在这里 ALTER 一次；重复执行无害。"""
-        cols = {r[1] for r in c.execute("PRAGMA table_info(literature)")}
-        if "title_zh" not in cols:
-            c.execute("ALTER TABLE literature ADD COLUMN title_zh TEXT")
 
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=15)
@@ -86,26 +83,34 @@ class SQLiteStore:
     def upsert_literature(self, doc: dict) -> str:
         doc_id = doc.get("doc_id") or _norm("doc", doc.get("file_hash") or doc.get("title", ""))
         with self._conn() as c:
-            c.execute("""INSERT INTO literature(doc_id,title,title_zh,doi,year,source,verify_status,
+            c.execute("""INSERT INTO literature(doc_id,title,doi,year,source,verify_status,
                        verify_reason,path,file_hash,title_sim,created_at)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?)
                        ON CONFLICT(doc_id) DO UPDATE SET
                        verify_status=excluded.verify_status, verify_reason=excluded.verify_reason,
-                       title_sim=excluded.title_sim, path=excluded.path,
-                       title_zh=COALESCE(NULLIF(excluded.title_zh,''), literature.title_zh)""",
-                      (doc_id, doc.get("title"), doc.get("title_zh"), doc.get("doi"),
+                       title_sim=excluded.title_sim, path=excluded.path""",
+                      (doc_id, doc.get("title"), doc.get("doi"),
                        int(doc.get("year") or 0),
                        doc.get("source", "auto_search"), doc.get("verify_status", "pending"),
                        doc.get("verify_reason"), doc.get("path"), doc.get("file_hash"),
                        float(doc.get("title_sim") or 0), _now()))
+        if doc.get("title_zh"):
+            self.set_title_zh(doc_id, doc["title_zh"])
         return doc_id
 
     def set_title_zh(self, doc_id: str, title_zh: str) -> None:
-        """只改中文标题，不碰其他字段。补翻译时用，避免把 path/reason 清空。"""
+        """中文标题单存一张表，不动 literature 的列。
+
+        为什么不用 ALTER 加列：云端每次启动是"先拉快照覆盖整个 db 文件、再开库"，
+        老库的列结构不一定跟得上代码；单开一张新表靠 CREATE TABLE IF NOT EXISTS
+        就能稳建档，不会有"列不存在"这种半路翻车。
+        """
         if not title_zh:
             return
         with self._conn() as c:
-            c.execute("UPDATE literature SET title_zh=? WHERE doc_id=?", (title_zh, doc_id))
+            c.execute("""INSERT INTO literature_title_zh(doc_id,title_zh) VALUES(?,?)
+                         ON CONFLICT(doc_id) DO UPDATE SET title_zh=excluded.title_zh""",
+                      (doc_id, title_zh))
 
     def find_literature_fuzzy(self, title: str, threshold: float = 0.92) -> dict | None:
         """标题相近就当同一篇。人工上传时常换文件名，靠文件名/哈希查重会漏。"""
@@ -131,7 +136,7 @@ class SQLiteStore:
 
     def get_literature(self, doc_id: str) -> dict | None:
         with self._conn() as c:
-            row = c.execute("SELECT * FROM literature WHERE doc_id=?", (doc_id,)).fetchone()
+            row = c.execute(_LIT_SELECT + " WHERE l.doc_id=?", (doc_id,)).fetchone()
         return dict(row) if row else None
 
     def find_literature(self, doi: str = "", title: str = "", file_hash: str = "") -> dict | None:
@@ -142,28 +147,28 @@ class SQLiteStore:
         """
         with self._conn() as c:
             if file_hash:
-                row = c.execute("SELECT * FROM literature WHERE file_hash=?", (file_hash,)).fetchone()
+                row = c.execute(_LIT_SELECT + " WHERE l.file_hash=?", (file_hash,)).fetchone()
                 if row:
                     return dict(row)
             if doi:
-                row = c.execute("SELECT * FROM literature WHERE lower(doi)=lower(?)",
+                row = c.execute(_LIT_SELECT + " WHERE lower(l.doi)=lower(?)",
                                 (doi.strip(),)).fetchone()
                 if row:
                     return dict(row)
             if title:
-                row = c.execute("SELECT * FROM literature WHERE title=?", (title.strip(),)).fetchone()
+                row = c.execute(_LIT_SELECT + " WHERE l.title=?", (title.strip(),)).fetchone()
                 if row:
                     return dict(row)
         return None
 
     def list_literature(self, status: str | None = None) -> list[dict]:
-        sql = "SELECT * FROM literature"
+        sql = _LIT_SELECT
         args: tuple = ()
         if status:
-            sql += " WHERE verify_status=?"
+            sql += " WHERE l.verify_status=?"
             args = (status,)
         with self._conn() as c:
-            return [dict(r) for r in c.execute(sql + " ORDER BY created_at DESC", args).fetchall()]
+            return [dict(r) for r in c.execute(sql + " ORDER BY l.created_at DESC", args).fetchall()]
 
     def add_chunk(self, chunk: dict) -> str:
         chunk_id = chunk["chunk_id"]

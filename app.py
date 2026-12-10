@@ -13,8 +13,8 @@ import tempfile
 import urllib.request
 import zipfile
 
-BUNDLE_URL = "https://aka.doubaocdn.com/s/9oy28yYxnC"
-BUNDLE_VERSION = "v3-20261210"
+BUNDLE_URL = "https://aka.doubaocdn.com/s/8GyhIBsvbV"
+BUNDLE_VERSION = "v4-20261210"
 TARGET = pathlib.Path(tempfile.gettempdir()) / "habitat_agent_code"
 MARKER = TARGET / ".stamp"
 
@@ -26,7 +26,7 @@ def fetch_bundle(timeout: int = 90) -> bytes:
 
 
 def unpack() -> pathlib.Path:
-    """标记文件里存版本号：版本不一致就重新解包，防止云端拿到上一次的旧代码。"""
+    """MARKER 文件里存版本号：版本不一致就重新解包，防止云端拿到上一次的旧代码。"""
     if MARKER.exists() and MARKER.read_text(encoding="utf-8").strip() == BUNDLE_VERSION \
             and (TARGET / "app.py").exists():
         return TARGET

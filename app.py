@@ -213,6 +213,8 @@ if page == "文献管理":
             res = search.harvest(q, lim, dl, int(fy) or None, store=store, log=lambda *_: None)
         st.session_state["last_harvest"] = {"query": q, "stats": res["stats"],
                                             "items": res["items"]}
+        if hasattr(store, "flush_now"):
+            store.flush_now()         # 本轮入库的文献先写回云端，再刷新页面
         st.rerun()
 
     last = st.session_state.get("last_harvest")
@@ -322,19 +324,38 @@ if page == "文献管理":
     missing = [l for l in lits if not (l.get("title_zh") or "")]
     if missing:
         c1, c2 = st.columns([1, 3])
-        if c1.button(f"补中文名（{len(missing)} 篇）", disabled=False):
-            zh = search.translate_titles([l["title"] for l in missing])
-            got = 0
-            for i, l in enumerate(missing):
-                if i in zh:
-                    if hasattr(store, "set_title_zh"):
-                        store.set_title_zh(l["doc_id"], zh[i])
+        if c1.button(f"补中文名（{len(missing)} 篇）"):
+            titles = [l["title"] for l in missing]
+            got, failed = 0, []
+            batch = 8
+            prog = st.progress(0.0, text="正在翻译标题……")
+            for start in range(0, len(titles), batch):
+                chunk = titles[start:start + batch]
+                zh = search.translate_titles(chunk)
+                for j, t in enumerate(chunk):
+                    i = start + j
+                    if j in zh:
+                        if hasattr(store, "set_title_zh"):
+                            store.set_title_zh(missing[i]["doc_id"], zh[j])
+                        else:
+                            store.upsert_literature(dict(missing[i], title_zh=zh[j]))
+                        got += 1
                     else:
-                        store.upsert_literature(dict(l, title_zh=zh[i]))
-                    got += 1
-            st.success(f"补上 {got} 篇中文名（这次花了 1 次模型调用）")
-            st.rerun()
-        c2.caption("这些是早先入库的文献，还没有中文标题。点一下补上，整批只调 1 次模型。")
+                        failed.append(t)
+                prog.progress(min(1.0, (start + len(chunk)) / max(1, len(titles))),
+                              text=f"已翻 {start + len(chunk)}/{len(titles)} 条")
+            if hasattr(store, "flush_now"):
+                store.flush_now()        # 先写回云端再重跑，否则会话一断这批中文名就丢了
+            prog.empty()
+            if got:
+                st.success(f"补上 {got} 篇中文名" +
+                           (f"，{len(failed)} 篇没翻出来（模型没返回，可以再点一次）" if failed else "") +
+                           f"（分 {(len(titles) - 1) // batch + 1} 批调用模型）")
+                st.rerun()
+            else:
+                st.error("一条都没翻出来：模型没返回结果。看侧栏「哪些操作花钱？」里的调用次数有没有增加——"
+                         "没增加就是模型没连上，增加了但这里还是空，就再点一次。")
+        c2.caption("这些是早先入库的文献，还没有中文标题。点一下补上，每 8 篇调 1 次模型。")
     for lit in lits:
         badge = {"verified": "已核实", "user_uploaded": "人工上传",
                  "suspicious": "待复核", "hallucinated": "判为编造",
@@ -355,6 +376,8 @@ if page == "文献管理":
                         value=False)
     if st.button("开始流水线", type="primary", disabled=not docs):
         res = pipeline.run_pipeline(docs, store=store, llm=client, force=force)
+        if hasattr(store, "flush_now"):
+            store.flush_now()         # 抽完立刻写回云端，别等下次读操作
         st.session_state["run_id"] = res["run_id"]
         st.success(f"运行编号 {res['run_id']}")
         if res.get("skipped_docs"):

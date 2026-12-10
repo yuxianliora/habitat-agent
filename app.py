@@ -269,7 +269,8 @@ if page == "文献管理":
     docs = [x["doc_id"] for x in store.list_literature()
             if x["verify_status"] in ("verified", "user_uploaded") and x.get("path")]
     st.caption(f"有正文、可抽取的文献 {len(docs)} 篇（没有正文的只登记题录，不参与抽取）")
-    force = st.checkbox("强制重新抽取已抽过的文献（会产生重复证据，只有换过文献内容才勾）", value=False)
+    force = st.checkbox("强制重新抽取已抽过的文献（会重新消耗模型调用；证据编号不变、已打的分数保留）",
+                        value=False)
     if st.button("开始流水线", type="primary", disabled=not docs):
         res = pipeline.run_pipeline(docs, store=store, llm=client, force=force)
         st.session_state["run_id"] = res["run_id"]
@@ -278,7 +279,7 @@ if page == "文献管理":
             st.warning("这 " + str(len(res["skipped_docs"])) +
                        " 篇之前已经抽过，本次跳过、没有重复抽取：" +
                        "；".join(x["title"] for x in res["skipped_docs"]) +
-                       "。确实要重抽，勾上面的「强制重新抽取」。")
+                       "。确实要重抽，勾上面的「强制重新抽取」（证据编号不变，只是重新算一遍）。")
         if not res["summary"] and not res.get("skipped_docs"):
             st.info("没有可抽取的新文献。")
         for stage, cnt in res["summary"].items():

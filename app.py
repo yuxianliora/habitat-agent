@@ -325,7 +325,22 @@ if page == "文献管理":
         st.caption("自检：" + st.session_state["zh_probe"])
     missing = [l for l in lits if not (l.get("title_zh") or "")]
     if missing:
-        c1, c2 = st.columns([1, 3])
+        c1, c2, c3 = st.columns([1, 1, 2])
+        if c3.button("试一条（诊断）"):
+            one = missing[0]
+            zh_d, err_d = search.translate_titles_dbg([one["title"]])
+            st.write("翻译结果：", zh_d, "｜错误：", err_d or "无")
+            if 0 in zh_d:
+                try:
+                    store.set_title_zh(one["doc_id"], zh_d[0])
+                    st.write("写库：成功")
+                except Exception as e:      # noqa: BLE001
+                    st.write("写库失败：", type(e).__name__, str(e))
+                if hasattr(store, "flush_now"):
+                    st.write("回写云端：", store.flush_now())
+                row_d = store.get_literature(one["doc_id"]) or {}
+                st.write("读回：", row_d.get("title_zh"), "｜返回里有没有 title_zh 字段：",
+                         "title_zh" in row_d)
         if c1.button(f"补中文名（{len(missing)} 篇）"):
             titles = [l["title"] for l in missing]
             got, failed, errs = 0, [], []

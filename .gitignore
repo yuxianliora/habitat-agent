@@ -7,6 +7,9 @@ venv/
 # 密钥：永远不要提交
 .env
 .env.*
+.streamlit/secrets.toml
+data/db/
+data/docs/
 
 # 运行产物
 reports/

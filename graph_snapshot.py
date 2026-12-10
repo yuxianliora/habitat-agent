@@ -20,7 +20,7 @@ import config
 
 SNAP_ID = "habitat"
 FLUSH_MIN_INTERVAL = 3.0     # 两次上传最小间隔（秒），防止连续写入把库打爆
-_WRITE_PREFIX = ("add_", "upsert_", "update_", "set_", "materialize", "delete_", "seed_")
+_WRITE_PREFIX = ("add_", "upsert_", "update_", "set_", "materialize", "delete_", "seed_", "clear_")
 
 
 def _dsn() -> str:
@@ -158,15 +158,24 @@ class SnapshotStore:
     def __init__(self, inner):
         self._inner = inner
         self._last = 0.0
+        self._dirty = False       # 有写入还没传上去
         self.last_error = ""
 
     def __getattr__(self, name):
         attr = getattr(self._inner, name)
-        if not callable(attr) or not name.startswith(_WRITE_PREFIX):
+        if not callable(attr):
+            return attr
+        if not name.startswith(_WRITE_PREFIX):
+            # 读操作之前先把欠着的快照补上。
+            # 连续写入会受 3 秒间隔限制，最后一次写入必须靠后续读取带出去，
+            # 否则重启拉到的就是中间状态。
+            if self._dirty:
+                self._flush()
             return attr
         # 读方法（list_/get_）不落盘；写方法调用后同步一次快照
         def wrapped(*args, **kwargs):
             result = attr(*args, **kwargs)
+            self._dirty = True
             self._flush()
             return result
         return wrapped
@@ -174,9 +183,11 @@ class SnapshotStore:
     def _flush(self) -> None:
         now = time.monotonic()
         if now - self._last < FLUSH_MIN_INTERVAL:
-            return
+            return                # 暂时不上传，_dirty 保持 True，等下一次写或读再补
         self._last = now
         ok, msg = push()
+        if ok:
+            self._dirty = False
         self.last_error = "" if ok else msg
 
     def flush_now(self) -> tuple[bool, str]:

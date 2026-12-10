@@ -134,6 +134,14 @@ def bootstrap():
 store = bootstrap()
 client = llm_mod.get_llm()
 
+
+def flush_store() -> None:
+    """重要操作结束后立刻把整库回存云端，别等 3 秒节流，防止重启回滚。"""
+    if hasattr(store, "flush_now"):
+        ok, msg = store.flush_now()
+        if not ok:
+            st.warning(f"云端快照回存失败：{msg}")
+
 st.sidebar.title("生境修复智能体")
 page = st.sidebar.radio("功能", ["文献管理", "图谱审核", "决策报告", "评测自检"])
 st.sidebar.caption(f"存储后端：{store.backend}　抽取模式：{client.mode}")
@@ -300,6 +308,7 @@ if page == "文献管理":
             st.info("没有可抽取的新文献。")
         for stage, cnt in res["summary"].items():
             st.markdown(f"- {stage}：{'失败' if cnt < 0 else cnt}")
+        flush_store()
 
     if st.session_state.get("run_id"):
         st.subheader("运行日志")
@@ -326,6 +335,7 @@ elif page == "图谱审核":
             "同级的（例如低地雨林与山地雨林）仍然保留为冲突，交给你裁决。")
         if st.button("按层级重判历史冲突并重建关系边"):
             r = pipeline.reassess_conflicts(store)
+            flush_store()
             st.success(f"重判完成：退回 {r['released']} 条，仍判冲突 {r['conflict']} 条，"
                        f"本次入库 {r['committed']} 条，当前关系边 {r['edges']} 条")
             st.rerun()
@@ -347,12 +357,14 @@ elif page == "图谱审核":
                 store.add_expert_edit({"claim_id": c["claim_id"], "action": "approve",
                                        "reviewer": "课题组成员", "reason": "人工复核通过"})
                 pipeline.rebuild_edges(store)
+                flush_store()
                 st.rerun()
             if c2.button("驳回", key=f"no_{c['claim_id']}"):
                 store.set_claim_status(c["claim_id"], "expert_rejected", "专家驳回")
                 store.add_expert_edit({"claim_id": c["claim_id"], "action": "reject",
                                        "reviewer": "课题组成员", "old_value": c["o_name"],
                                        "reason": "专家驳回"})
+                flush_store()
                 st.rerun()
 
             with st.form(key=f"ovr_{c['claim_id']}"):
@@ -449,6 +461,7 @@ elif page == "决策报告":
                     rpt = report.assemble(store, cleaned, client, run_id, proposed=[])
                     st.session_state["rpt"] = rpt
                     st.session_state["rpt_path"] = report.save_report(rpt["markdown"], run_id)
+                    flush_store()
 
     st.subheader("一、监测数据")
     up = st.file_uploader("CSV（字段模板见 data/sample_survey.csv）", type=["csv"])
@@ -492,6 +505,7 @@ elif page == "决策报告":
                 rpt = report.assemble(store, chosen, client, run_id, proposed=proposed)
                 st.session_state["rpt"] = rpt
                 st.session_state["rpt_path"] = report.save_report(rpt["markdown"], run_id)
+                flush_store()
 
     rpt = st.session_state.get("rpt")
     if rpt:

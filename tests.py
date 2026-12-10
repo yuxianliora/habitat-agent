@@ -19,6 +19,7 @@ import ontology
 import pipeline
 import report
 import survey as survey_mod
+import survey_nl
 import verify
 
 RESULTS: list[tuple[str, bool, str]] = []
@@ -242,6 +243,29 @@ def t_pipeline_skips_processed_doc():
                 f"强制重抽后 {after_force} 条（仍不重复）")
 
 
+def t_nl_rule_parse():
+    """大白话描述必须能整理成和 CSV 一样的字段，并过同一套校验。"""
+    text = ("霸王岭这块地面积110公顷，郁闭度45%，海拔950米，坡度18度，隔离度3.4公里，"
+            "榕属每公顷2.6株，有4群长臂猿，距道路600米，干扰指数0.8，年降雨2400毫米。")
+    row, notes, method = survey_nl.parse_free_text(text)
+    cleaned, errs = survey_nl.confirm_row(row)
+    ok = (cleaned is not None and not errs
+          and cleaned["canopy_cover_pct"] == 45.0 and cleaned["elevation_m"] == 950.0
+          and cleaned["fig_density_per_ha"] == 2.6 and cleaned["group_count"] == 4.0
+          and cleaned["human_disturbance_index"] == 0.8)
+    return ok, (f"解析方式 {method}；校验错误 {errs}；"
+                f"郁闭度 {row.get('canopy_cover_pct')}，海拔 {row.get('elevation_m')}，"
+                f"隔离度 {row.get('patch_isolation_km')}")
+
+
+def t_nl_missing_fields_flagged():
+    """只说一句"郁闭度45"时，缺的必填项必须被点出来，不能直接出报告。"""
+    row, notes, method = survey_nl.parse_free_text("郁闭度45%")
+    cleaned, errs = survey_nl.confirm_row(row)
+    ok = cleaned is None and len(errs) >= 5 and any("缺" in n for n in notes)
+    return ok, f"提示 {len(notes)} 条，校验报错 {len(errs)} 条（缺项不许出报告）"
+
+
 def t_expert_reject_changes_report():
     store = _temp_store()
     doc_id = _prepare(store)
@@ -399,6 +423,8 @@ CASES = [
     ("第二道：英文弱化词识别", t_english_weak_words),
     ("重复：同一文件按指纹识别", t_duplicate_literature_detected),
     ("重复：已抽文献默认跳过", t_pipeline_skips_processed_doc),
+    ("自然语言：大白话转监测字段", t_nl_rule_parse),
+    ("自然语言：缺必填项不许出报告", t_nl_missing_fields_flagged),
     ("流水线：专家驳回改变报告", t_expert_reject_changes_report),
     ("第三道：适宜性拦截", t_suitability_gate),
     ("监测数据：字段校验", t_survey_field_validation),

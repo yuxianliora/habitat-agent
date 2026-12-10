@@ -22,6 +22,7 @@ import pipeline
 import report
 import search
 import survey as survey_mod
+import survey_nl
 import traps
 import verify
 
@@ -152,6 +153,21 @@ st.sidebar.markdown(
     f"待审 {stats['claim_pending']}　冲突 {stats['claim_conflict']}  \n"
     f"实体 {stats['entity']}　关系 {stats['edge']}"
 )
+
+_usage = llm_mod.get_usage()
+with st.sidebar.expander("哪些操作花钱？（只有调模型才花钱）"):
+    st.markdown(
+        "**会调 DeepSeek 的操作**\n\n"
+        "- 开始流水线：每段正文 1 次抽取 + 每条关系 1 次事实核查，文献越多越贵\n"
+        "- 决策报告 → 识别这段话里的数字：1 次\n"
+        "- 生成决策报告：每条候选措施 1 次适宜性判断 + 1 次事实核查\n\n"
+        "**不花钱的操作**\n\n"
+        "- 检索文献、真伪校验（OpenAlex / Crossref 免费接口）\n"
+        "- 上传文献、采信、驳回、改值、重判冲突、重建关系边\n"
+        "- 下载报告、判据自检用例、抽取质量评测（只比对已有数据）")
+    st.caption(f"自应用启动以来：调用 {_usage['calls']} 次，"
+               f"输入 {_usage['prompt_tokens']} + 输出 {_usage['completion_tokens']} token。"
+               "应用重启后清零。")
 
 
 # ================================================================== 第一页
@@ -393,6 +409,46 @@ elif page == "图谱审核":
 elif page == "决策报告":
     st.header("决策报告")
     st.caption("监测数据按阈值触发问题，去知识图谱取措施，过三道校验，再过认知陷阱判据，才出报告。")
+
+    with st.expander("不想做表格？直接用大白话说一块林子的情况", expanded=False):
+        st.caption("例子：霸王岭 BWL-09 这块地，面积110公顷，郁闭度45%，海拔950米，坡度18度，"
+                   "隔离度3.4公里，榕属每公顷2.6株，有4群长臂猿，离公路600米，"
+                   "干扰指数0.8，年降雨2400毫米。缺哪项它会告诉你，补上就行。")
+        nl_text = st.text_area("把监测情况写成一段话", height=110, key="nl_text")
+        if st.button("识别这段话里的数字（调一次模型）"):
+            if nl_text.strip():
+                row, notes, method = survey_nl.parse_free_text(nl_text)
+                st.session_state["nl_row"] = row
+                st.session_state["nl_notes"] = notes
+                st.session_state["nl_method"] = method
+            else:
+                st.warning("先写一段话再点。")
+        if st.session_state.get("nl_row"):
+            st.caption("解析方式：" + st.session_state.get("nl_method", ""))
+            for n in st.session_state.get("nl_notes", []):
+                st.warning(n)
+            st.markdown("**核对数字，听错了就改，改完再出报告。**")
+            row = st.session_state["nl_row"]
+            with st.form("nl_confirm"):
+                vals: dict = {}
+                cols = st.columns(3)
+                for i, f in enumerate(survey_mod.FIELDS):
+                    label = f["label"] + ("（必填）" if f["required"] else "（可空）")
+                    vals[f["name"]] = cols[i % 3].text_input(
+                        label, value=row.get(f["name"], ""), key="nl_" + f["name"])
+                submitted_nl = st.form_submit_button("数字没问题，生成决策报告", type="primary")
+            if submitted_nl:
+                cleaned, errs = survey_nl.confirm_row(vals)
+                if errs:
+                    st.error("还有字段不合格：")
+                    for e in errs:
+                        st.markdown(f"- {e}")
+                else:
+                    store.add_survey(cleaned)
+                    run_id = pipeline.new_run_id()
+                    rpt = report.assemble(store, cleaned, client, run_id, proposed=[])
+                    st.session_state["rpt"] = rpt
+                    st.session_state["rpt_path"] = report.save_report(rpt["markdown"], run_id)
 
     st.subheader("一、监测数据")
     up = st.file_uploader("CSV（字段模板见 data/sample_survey.csv）", type=["csv"])

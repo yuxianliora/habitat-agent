@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 import pathlib
+import re
 
 # 字段定义：名称、中文标签、是否必填、取值范围
 FIELDS: list[dict] = [

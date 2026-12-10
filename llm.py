@@ -141,6 +141,21 @@ def get_usage() -> dict:
     return dict(USAGE)
 
 
+def json_chat(system: str, user: str, max_tokens: int = 800) -> dict:
+    """让模型返回一个 JSON 对象。用于把自然语言描述整理成结构化字段。
+
+    没有配置模型时返回空字典，由调用方退回规则解析，不在这里硬报错。
+    """
+    if get_llm().mode != "openai":
+        return {}
+    raw = _openai_chat([{"role": "system", "content": system},
+                        {"role": "user", "content": user}], max_tokens=max_tokens)
+    m = re.search(r"\{[\s\S]*\}", raw)
+    if not m:
+        raise ValueError("模型没有返回可解析的 JSON")
+    return json.loads(m.group(0))
+
+
 def reset_usage() -> None:
     USAGE.update({"calls": 0, "prompt_tokens": 0, "completion_tokens": 0})
 

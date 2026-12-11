@@ -243,16 +243,25 @@ def render(store) -> None:
                             "title_sim": lit.get("title_sim") or 0,
                         })
                         _save_back(store)
-                        st.session_state["lit_msg"] = (
-                            f"抓到并存进库了（{len(data)//1024} KB，来源 {used[:60]}）。"
-                            "这篇现在有正文，去「五、运行抽取流水线」就能抽证据。")
+                        st.session_state[f"grab_msg_{doc_id}"] = (
+                            "ok", f"抓到并存进库了（{len(data)//1024} KB，来源 {used[:60]}）。"
+                                  "这篇现在有正文，去「五、运行抽取流水线」就能抽证据。")
                     else:
-                        st.session_state["lit_msg"] = (
-                            f"没抓到：{err}。这种只能点「打开论文」用学校权限下，"
-                            "回来拖进「二、上传我自己的 PDF」。")
+                        st.session_state[f"grab_msg_{doc_id}"] = (
+                            "fail", f"没抓到：{err}。这一步机器过不去——PMC 有人机校验、"
+                                    "出版社有防盗链，只能人来做：点「打开论文」用学校权限下载 PDF，"
+                                    "回来拖进上面「二、上传我自己的 PDF」，系统会自动认成这一篇、只补正文。")
                     st.rerun()
             else:
                 b3.caption("没有论文编号，站内抓不了")
+
+            gmsg = st.session_state.get(f"grab_msg_{doc_id}")
+            if gmsg:
+                kind, text = gmsg
+                if kind == "ok":
+                    st.success(text)
+                else:
+                    st.error(text)
 
             _stage = st.session_state.get(f"del_stage_{doc_id}", 0)
             if _stage == 0:

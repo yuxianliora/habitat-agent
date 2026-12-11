@@ -100,14 +100,13 @@ def _resolve_pmc_dir(url: str) -> str:
     except Exception:  # noqa: BLE001
         return ""
     import re
-    m = re.search(r'href="([^"]+\.pdf)"', html)
+    m = re.search(r'name="citation_pdf_url"\s+content="([^"]+)"', html)
+    if not m:
+        m = re.search(r'href="([^"]+\.pdf)"', html)
     if not m:
         return ""
-    u = m.group(1)
-    if u.startswith("http"):
-        return u
-    base = urllib.parse.urlsplit(url)
-    return f"{base.scheme}://{base.netloc}" + (u if u.startswith("/") else "/" + u)
+    # 相对地址必须相对当前页拼，不能直接挂到域名根上
+    return urllib.parse.urljoin(url, m.group(1))
 
 
 def grab_for(doi: str, fallback_url: str = "") -> tuple[bytes | None, str, str]:

@@ -198,10 +198,9 @@ if page == "文献管理":
             st.session_state.pop("seed_error", None)
             st.rerun()
 
-    st.subheader("一、按主题自动检索（OpenAlex，免费）")
-    st.caption("系统自己去搜，搜到的每条都要过 Crossref 真伪校验；判为编造的当场丢弃。"
-               "同一个检索词的第 1 页永远是同一批，所以这里会自动往后翻页，"
-               "把库里已有的跳过，直到凑够你要的条数或者翻完为止。")
+    st.subheader("一、让系统自己去搜（不花钱）")
+    st.caption("填一个题目，系统自己去学术库里搜，每条都当场核对是不是真论文，编造的当场丢掉。"
+               "库里已有过的会自动跳过，接着往下翻，直到凑够你要的条数。")
     with st.form("auto_search"):
         q = st.text_input("检索主题（英文效果更好）", value="Hainan gibbon habitat restoration")
         c1, c2, c3 = st.columns(3)
@@ -245,7 +244,7 @@ if page == "文献管理":
                     st.caption(f"　{tail}")
 
     st.divider()
-    st.subheader("二、手工上传文献")
+    st.subheader("二、上传我自己的 PDF")
     st.caption("出版社反爬取不到全文的文献，由课题组自己发进来，走人工上传通道，单独标注。")
     up = st.file_uploader("支持 PDF / TXT / MD", type=["pdf", "txt", "md"])
     if up is not None:
@@ -296,11 +295,11 @@ if page == "文献管理":
                         st.success(f"已入库，编号 {doc_id}，正文 {result.get('char_count')} 字符")
 
     st.divider()
-    st.subheader("三、按 DOI / 标题登记")
+    st.subheader("三、只给论文编号或题目也能登记")
     with st.form("manual_lit"):
         title = st.text_input("标题")
         c1, c2 = st.columns(2)
-        doi = c1.text_input("DOI（可空）")
+        doi = c1.text_input("论文编号（可空）")
         year = c2.number_input("年份（可空填 0）", min_value=0, max_value=2100, value=0, step=1)
         submitted = st.form_submit_button("校验并登记")
     if submitted and title.strip():

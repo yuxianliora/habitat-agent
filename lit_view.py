@@ -141,8 +141,8 @@ def render(store) -> None:
         st.info("按这个条件一篇都没筛到，把筛选放宽一点。")
         return
 
-    st.caption("每篇下面三个按钮：**打开论文**（当场证明这篇是真的）、**看原文**（PDF 直接在页面里翻）、"
-               "**删除**（连同它的证据一起作废）。")
+    st.caption("每篇三个按钮：**打开论文**（当场证明这篇是真的）、**看原文**（PDF 直接在页面里翻）、"
+               "**删除**（点两下：先点删除，再点确认，连正文和证据一起清掉）。")
 
     for lit in lits:
         doc_id = lit["doc_id"]
@@ -191,15 +191,19 @@ def render(store) -> None:
                           key=f"nofull_{doc_id}",
                           help="这篇只登记了题录。点「打开论文」去下载 PDF，再走上面的上传通道。")
 
-            with st.expander("删除这一篇"):
-                if synthetic:
-                    st.warning("这是演示用合成文本，留着会当证据用，建议删掉。")
-                st.caption("删掉之后：它的正文、证据一起作废，关系边按剩下的证据重建。这一步不可撤销。")
-                do_delete = _deleter(store)
-                rm_file = st.checkbox("连 data/docs 里的文件一起删", value=True,
-                                      key=f"rmfile_{doc_id}")
-                if st.button("确认删除", key=f"del_{doc_id}", type="primary"):
-                    res = do_delete(doc_id, remove_file=rm_file)
+            if synthetic:
+                st.warning("这是演示用合成文本，留着会被当成证据，删掉它。")
+
+            _stage = st.session_state.get(f"del_stage_{doc_id}", 0)
+            if _stage == 0:
+                if st.button("🗑 删除这篇（连正文、证据一起删）", key=f"del_{doc_id}"):
+                    st.session_state[f"del_stage_{doc_id}"] = 1
+                    st.rerun()
+            else:
+                st.warning("删了就找不回来。确定删掉这篇吗？")
+                c1, c2 = st.columns(2)
+                if c1.button("确认删除", key=f"delok_{doc_id}", type="primary"):
+                    res = _deleter(store)(doc_id, remove_file=True)
                     if res.get("ok"):
                         try:
                             n_edge = pipeline.rebuild_edges(store)
@@ -214,6 +218,10 @@ def render(store) -> None:
                         )
                     else:
                         st.session_state["lit_msg"] = f"没删成：{res.get('reason') or res.get('msg')}"
+                    st.session_state[f"del_stage_{doc_id}"] = 0
+                    st.rerun()
+                if c2.button("取消", key=f"delno_{doc_id}"):
+                    st.session_state[f"del_stage_{doc_id}"] = 0
                     st.rerun()
 
             if st.session_state.get(f"open_{doc_id}") and file_ok:

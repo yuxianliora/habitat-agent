@@ -136,14 +136,16 @@ def search_europepmc(query: str, limit: int = 10) -> list[dict]:
     return out
 
 
-def search_semantic(query: str, limit: int = 10) -> list[dict]:
+def search_semantic(query: str, limit: int = 10, offset: int = 0) -> list[dict]:
     """Semantic Scholar：艾伦人工智能研究所的学术搜索，带一句机器摘要。
 
     免费但不带钥匙时限制很严，被限流就返回空清单，不影响别的来源。
+    offset 用来往后翻页，同一关键词的第 1 批永远是同一批。
     """
     url = ("https://api.semanticscholar.org/graph/v1/paper/search?"
            + urllib.parse.urlencode({"query": query,
                                      "limit": max(1, min(limit, 20)),
+                                     "offset": max(0, offset),
                                      "fields": "title,year,venue,citationCount,"
                                                "externalIds,openAccessPdf"}))
     data = _get(url)

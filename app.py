@@ -241,13 +241,24 @@ if page == "文献管理":
             sc = st.checkbox("按被引次数从高到低取（先要学界认可度高的）", value=False)
             zh_t = st.checkbox("把英文题目翻成中文（约一次模型调用，一两分钱）", value=True)
             dl = st.checkbox("入库时尝试下载开放获取全文", value=True)
-        go = st.form_submit_button("开始", type="primary")
+        cA, cB = st.columns([1, 1])
+        go = cA.form_submit_button("开始", type="primary", use_container_width=True)
+        nxt = cB.form_submit_button("换一批（同关键词往后翻）", use_container_width=True)
 
-    if go and mode.startswith("给我链接"):
-        with st.spinner("正在问三个英文库（OpenAlex / Europe PMC / Semantic Scholar）……"):
+    if q != st.session_state.get("link_q"):
+        st.session_state["link_q"] = q
+        st.session_state["link_pg"] = 1
+    if go:
+        st.session_state["link_pg"] = 1
+    if nxt:
+        st.session_state["link_pg"] = st.session_state.get("link_pg", 1) + 1
+    pg = max(1, int(st.session_state.get("link_pg", 1)))
+
+    if (go or nxt) and mode.startswith("给我链接"):
+        with st.spinner(f"正在问三个英文库（第 {pg} 批）……"):
             oa = search.search_works(q, limit=lim, from_year=int(fy) or None,
                                      only_journal=oj, sort_by_cited=sc,
-                                     per_page=max(lim, 10))
+                                     per_page=max(lim, 10), page=pg)
             for it in oa:
                 it.setdefault("source", "OpenAlex")
             try:
@@ -255,7 +266,7 @@ if page == "文献管理":
             except Exception:  # noqa: BLE001
                 ep = []
             try:
-                s2 = search.search_semantic(q, limit=lim)
+                s2 = search.search_semantic(q, limit=lim, offset=(pg - 1) * lim)
             except Exception:  # noqa: BLE001
                 s2 = []
 
@@ -304,7 +315,9 @@ if page == "文献管理":
         if not merged:
             st.info("这个主题一条都没搜到。换个词，或把起始年份调早。")
         else:
-            st.markdown(f"**英文期刊 {len(merged)} 篇**（{src_line}）")
+            st.markdown(f"**英文期刊 {len(merged)} 篇（第 {pg} 批）**（{src_line}）")
+            st.caption("同一个关键词，第 1 批每回都一样——这是库按相关性排好的固定顺序，不是出错。"
+                       "想要新的：点上面的「换一批」往后翻，或者换关键词。翻到底了会只剩几条甚至空。")
             st.caption("🟢 免费全文，点开就能下　🟡 有正文但出版社要钱，需学校账号或校园网　"
                        "🔴 只有题录，没正文")
             for i, it in enumerate(merged):

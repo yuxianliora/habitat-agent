@@ -71,6 +71,16 @@ def _paper(ctx: dict, doc_id: str, cache: dict) -> str:
     return cache[doc_id]
 
 
+class PipelineCancelled(Exception):
+    """用户点了“立即停止”。抛出来一路冲到 run_pipeline，把已经干的活留住。"""
+
+
+def _check_stop(ctx: dict) -> None:
+    f = ctx.get("should_stop")
+    if f and f():
+        raise PipelineCancelled("用户手动停止")
+
+
 def new_run_id() -> str:
     return time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:4]
 
@@ -81,6 +91,7 @@ def _stage_ingest(ctx: dict) -> tuple[str, int]:
     """把文献正文切块入库。已有块就跳过，避免重复。"""
     store, count = ctx["store"], 0
     for doc_id in ctx["doc_ids"]:
+        _check_stop(ctx)
         lit0 = store.get_literature(doc_id) or {}
         name = _short(lit0.get("title") or doc_id)
         if store.list_chunks(doc_id):
@@ -111,6 +122,7 @@ def _stage_lit_verify(ctx: dict) -> tuple[str, int]:
     """第一道校验：文献是否真实存在。网络失败单独归类，不退化成"编造"。"""
     store, count = ctx["store"], 0
     for doc_id in ctx["doc_ids"]:
+        _check_stop(ctx)
         lit = store.get_literature(doc_id)
         if not lit:
             continue
@@ -137,6 +149,7 @@ def _stage_extract(ctx: dict) -> tuple[str, int]:
     store, llm, count = ctx["store"], ctx["llm"], 0
     cache: dict = {}
     for n_doc, doc_id in enumerate(ctx["doc_ids"], 1):
+        _check_stop(ctx)
         lit = store.get_literature(doc_id) or {}
         name = _short(lit.get("title") or doc_id)
         if lit.get("verify_status") not in QUALIFIED:
@@ -147,6 +160,7 @@ def _stage_extract(ctx: dict) -> tuple[str, int]:
                   f"每块调一次模型")
         got_doc = 0
         for i, chunk in enumerate(chunks, 1):
+            _check_stop(ctx)
             where = f"{_sec(chunk.get('section'))}·第{i}/{len(chunks)}块·p{chunk.get('page') or '?'}"
             got = 0
             for t in extract.extract_from_chunk(chunk, llm, ctx["run_id"]):
@@ -179,6 +193,7 @@ def _stage_ontology(ctx: dict) -> tuple[str, int]:
     for c in claims:
         if float(c.get("confidence") or 0) > 0:
             continue                      # 已打过分的不重复判定
+        _check_stop(ctx)
         checked += 1
         ok, why = ontology.validate_claim(c)
         if not ok:
@@ -201,6 +216,7 @@ def _stage_triple_verify(ctx: dict) -> tuple[str, int]:
     cache: dict = {}
     _say(ctx, f"要逐条核查 {total} 条（每条一次模型调用，这一步最慢）")
     for i, c in enumerate(claims, 1):
+        _check_stop(ctx)
         quote = c.get("quote") or ""
         chunk = store.get_chunk(c["chunk_id"]) or {}
         tag = f"{c['s_name']} —{c['rel']}→ {c['o_name']}"
@@ -246,6 +262,7 @@ def _stage_conflict(ctx: dict) -> tuple[str, int]:
             c["o_name"], []).append(c)
     conflicts = 0
     for (s, rel, o_type), objs in groups.items():
+        _check_stop(ctx)
         flat = [c for lst in objs.values() for c in lst]
         kept, _folded = ontology.collapse_by_hierarchy(flat)
         remaining = {ontology.normalize_name(c["o_name"]) for c in kept}
@@ -278,6 +295,7 @@ def _stage_commit(ctx: dict) -> tuple[str, int]:
     committed = 0
     cache: dict = {}
     for _key, items in groups.items():
+        _check_stop(ctx)
         kept, folded = ontology.collapse_by_hierarchy(items)
         for c in kept:
             store.upsert_entity(c["s_name"], c["s_type"])
@@ -315,7 +333,7 @@ STAGE_FN = {
 
 def run_pipeline(doc_ids: list[str], run_id: str | None = None,
                  store=None, llm=None, resume: bool = True, force: bool = False,
-                 on_stage=None, on_log=None) -> dict:
+                 on_stage=None, on_log=None, should_stop=None) -> dict:
     store = store or graph.get_store()
     llm = llm or llm_mod.get_llm()
     run_id = run_id or new_run_id()
@@ -338,7 +356,8 @@ def run_pipeline(doc_ids: list[str], run_id: str | None = None,
     _say({"log": on_log},
          f"本次要跑 {len(doc_ids)} 篇；另有 {len(skipped)} 篇之前抽过，自动跳过，不重复烧模型")
 
-    ctx = {"store": store, "llm": llm, "doc_ids": doc_ids, "run_id": run_id, "log": on_log}
+    ctx = {"store": store, "llm": llm, "doc_ids": doc_ids, "run_id": run_id,
+           "log": on_log, "should_stop": should_stop}
     summary: dict[str, int] = {}
     if not doc_ids:
         store.log_stage(run_id, "INGEST", "skipped",
@@ -359,6 +378,7 @@ def run_pipeline(doc_ids: list[str], run_id: str | None = None,
             continue
         _say(ctx, f"—— 第 {i}/{len(steps)} 步开始：{STAGE_ZH[stage]} ——")
         try:
+            _check_stop(ctx)
             status, cnt = STAGE_FN[stage](ctx)
             store.log_stage(run_id, stage, status, "", cnt)
             store.set_done(run_id, stage)
@@ -368,6 +388,17 @@ def run_pipeline(doc_ids: list[str], run_id: str | None = None,
                     on_stage(stage, status, cnt)
                 except Exception:   # noqa: BLE001
                     pass
+        except PipelineCancelled:
+            store.log_stage(run_id, stage, "cancelled", "用户点了立即停止")
+            summary[stage] = -2
+            if on_stage:
+                try:
+                    on_stage(stage, "cancelled", -2)
+                except Exception:   # noqa: BLE001
+                    pass
+            _say(ctx, "⏹ 已按你的要求停下。已经抽到、已经存好的东西都留着，下次接着跑会跳过它们。")
+            return {"run_id": run_id, "summary": summary, "store": store,
+                    "skipped_docs": skipped, "cancelled": True}
         except Exception as e:
             store.log_stage(run_id, stage, "failed", f"{type(e).__name__}: {e}")
             summary[stage] = -1

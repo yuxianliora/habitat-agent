@@ -31,10 +31,103 @@ import report
 import search
 import survey as survey_mod
 import survey_nl
+import threading
 import traps
 import verify
 
 st.set_page_config(page_title="海南长臂猿生境修复智能体", layout="wide")
+
+
+# ---------------------------------------------------------------- 流水线后台跑
+# 为什么放后台：Streamlit 的按钮在脚本跑的时候点不动。把流水线丢到线程里，
+# 页面就一直能响应，右上角那个“立即停止”才真的按得下去。
+
+def _pipe_worker(job: dict) -> None:
+    """后台线程：只写 job 里的数据，一律不碰 st.*。"""
+    lines, t0, store = job["lines"], job["t0"], job["store"]
+
+    def log(msg: str) -> None:
+        lines.append(f"[{time.time() - t0:6.1f}s] {msg}")
+
+    def on_stage(stage: str, status: str, cnt: int) -> None:
+        job["done"] += 1
+        zh = pipeline.STAGE_ZH.get(stage, stage)
+        if status == "cancelled":
+            return
+        mark = "失败" if cnt < 0 else ("本次跳过" if status == "skipped" else f"{cnt} 条")
+        lines.append(f"[{time.time() - t0:6.1f}s] ✔ {zh} 这一步完成：{mark}")
+
+    try:
+        res = pipeline.run_pipeline(job["docs"], store=store, llm=job["client"],
+                                    force=job["force"], on_stage=on_stage, on_log=log,
+                                    should_stop=job["stop"].is_set)
+        job["run_id"] = res.get("run_id")
+        job["cancelled"] = bool(res.get("cancelled"))
+        job["out"] = res.get("summary") or {}
+        job["skipped"] = res.get("skipped_docs") or []
+        if not job["cancelled"]:
+            try:
+                job["n_edges"] = pipeline.rebuild_edges(store)
+            except Exception as e:  # noqa: BLE001
+                log(f"关系边重建没成功（{type(e).__name__}: {e}），抽取结果已经存好了")
+        if hasattr(store, "flush_now"):
+            store.flush_now()
+        log("流水线结束" if not job["cancelled"] else "已停止，抽到的证据都保留在库里")
+    except Exception as e:  # noqa: BLE001
+        job["error"] = f"{type(e).__name__}: {e}"
+        log(f"出错停下：{job['error']}")
+    finally:
+        job["finished"] = True
+
+
+@st.fragment(run_every="1s")
+def _pipe_live() -> None:
+    """每秒自己刷一次，负责画进度、画直播、接“立即停止”。"""
+    job = st.session_state.get("pipe_job")
+    if not job:
+        return
+    if not job["started"]:
+        job["started"] = True
+        threading.Thread(target=_pipe_worker, args=(job,), daemon=True).start()
+
+    n = job["n_stage"]
+    done = job["done"]
+    if job["finished"]:
+        bar_text = "已结束" if job["cancelled"] else "跑完了"
+    else:
+        bar_text = f"第 {done}/{n} 步进行中（已经跑了 {time.time() - job['t0']:.0f} 秒）"
+    st.progress(1.0 if job["finished"] else min(done / n, 1.0), text=bar_text)
+
+    if not job["finished"]:
+        if st.button("⏹ 立即停止（已抽到的证据都留着）", type="secondary"):
+            job["stop"].set()
+            st.rerun(scope="fragment")
+        st.caption("点上面这个按钮就在下一小步停下来；不用等它跑完，也不用去右上角找 Stop。")
+    elif job["cancelled"]:
+        st.warning("已按你的要求停止。已经抽到并写进库的，全都留着；"
+                   "下次再点开始会跳过这些，不会重复花钱。")
+    elif job["error"]:
+        st.error(f"跑一半出错停了：{job['error']}")
+
+    lines = job["lines"]
+    st.caption("执行过程直播（最新一行在最上面）：哪篇文章、哪一块正文、抽出了什么、"
+               "依据哪句原文，都逐行写着。")
+    st.code("\n".join(list(reversed(lines[-120:]))), language=None, height=420,
+            wrap_lines=True)
+
+    if job["finished"] and not job["cancelled"] and not job["error"]:
+        st.session_state["run_id"] = job["run_id"]
+        st.success(f"全部跑完，运行编号 {job['run_id']}。"
+                   f"关系边已按当前证据重建 {job['n_edges']} 条，不用再点别的。")
+        if job.get("skipped"):
+            st.warning("这 " + str(len(job["skipped"])) + " 篇之前已经抽过，本次跳过：" +
+                       "；".join(x["title"] for x in job["skipped"][:6]))
+        for stage, cnt in (job["out"] or {}).items():
+            st.markdown(f"- {pipeline.STAGE_ZH.get(stage, stage)}："
+                        f"{'失败' if cnt < 0 else str(cnt) + ' 条'}")
+        if st.button("清掉这块直播窗"):
+            st.session_state.pop("pipe_job", None)
+            st.rerun()
 
 # 云端判定：Streamlit Cloud 的代码目录固定在 /mount/src 下
 IS_CLOUD = pathlib.Path("/mount/src").exists()
@@ -720,64 +813,30 @@ if page == "文献管理":
     force = st.checkbox("强制重新抽取已抽过的文献（会重新消耗模型调用；证据编号不变、已打的分数保留）",
                         value=False)
     if st.button("开始流水线（一条龙跑到底，不用再点别的）", type="primary", disabled=not picked):
-        docs = list(picked)
-        n_stage = len(pipeline.STAGE_ZH)
-        t_start = time.time()
-        lines: list[str] = []
-        state = {"done": 0}
-        bar = st.progress(0.0, text="准备开始……")
-        st.caption("下面是执行过程直播（**最新的一行在最上面**）：哪篇文章、哪一块正文、抽出了什么、"
-                   "依据哪句原文，都会逐行写出来。跑完可以在「运行日志」里翻完整记录。")
-        live = st.empty()
+        # 重活丢到后台线程，页面保持可点，这样才能随时按“立即停止”
+        st.session_state["pipe_job"] = {
+            "lines": [],
+            "t0": time.time(),
+            "done": 0,
+            "n_stage": len(pipeline.STAGE_ZH),
+            "docs": list(picked),
+            "force": force,
+            "store": store,
+            "client": client,
+            "stop": threading.Event(),
+            "finished": False,
+            "cancelled": False,
+            "error": None,
+            "run_id": None,
+            "n_edges": 0,
+            "started": False,
+            "out": [],
+        }
+        st.rerun()
 
-        def _paint() -> None:
-            tail = list(reversed(lines[-120:]))
-            live.code("\n".join(tail), language=None, height=460, wrap_lines=True)
-
-        def _log(msg: str) -> None:
-            lines.append(f"[{time.time() - t_start:6.1f}s] {msg}")
-            _paint()
-
-        def _on_stage(stage: str, status: str, cnt: int) -> None:
-            state["done"] += 1
-            zh = pipeline.STAGE_ZH.get(stage, stage)
-            bar.progress(min(state["done"] / n_stage, 1.0),
-                         text=f"第 {state['done']}/{n_stage} 步：{zh}")
-            if status != "skipped":
-                lines.append(f"[{time.time() - t_start:6.1f}s] ✔ {zh} 这一步完成："
-                             f"{'失败' if cnt < 0 else cnt} 条")
-                _paint()
-
-        _log(f"开跑：这次 {len(docs)} 篇，共 {n_stage} 步。每步都要调模型，15 篇大概几分钟。")
-        res = pipeline.run_pipeline(docs, store=store, llm=client, force=force,
-                                    on_stage=_on_stage, on_log=_log)
-        bar.progress(1.0, text="跑完了")
-        st.session_state["pipe_lines"] = lines
-        if hasattr(store, "flush_now"):
-            store.flush_now()         # 抽完立刻写回云端，别等下次读操作
-        st.session_state["run_id"] = res["run_id"]
-        # 一条龙：跑完顺手按当前证据把关系边重建好，不用再去点下面那个按钮
-        n_edges = 0
-        try:
-            n_edges = pipeline.rebuild_edges(store)
-            if hasattr(store, "flush_now"):
-                store.flush_now()
-        except Exception as e:  # noqa: BLE001
-            st.warning(f"关系边重建没成功（{type(e).__name__}: {e}），数据已经存好，"
-                       "不影响抽取结果。")
-        st.success(f"全部跑完，运行编号 {res['run_id']}。"
-                   f"关系边已按当前证据重建 {n_edges} 条，不用再点别的。")
-        if res.get("skipped_docs"):
-            st.warning("这 " + str(len(res["skipped_docs"])) +
-                       " 篇之前已经抽过，本次跳过、没有重复抽取：" +
-                       "；".join(x["title"] for x in res["skipped_docs"]) +
-                       "。确实要重抽，勾上面的「强制重新抽取」（证据编号不变，只是重新算一遍）。")
-        if not res["summary"] and not res.get("skipped_docs"):
-            st.info("没有可抽取的新文献。")
-        for stage, cnt in res["summary"].items():
-            st.markdown(f"- {pipeline.STAGE_ZH.get(stage, stage)}："
-                        f"{'失败' if cnt < 0 else str(cnt) + ' 条'}")
-        flush_store()
+    job = st.session_state.get("pipe_job")
+    if job:
+        _pipe_live()
 
     if st.session_state.get("run_id"):
         st.subheader("运行日志")

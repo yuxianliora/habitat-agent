@@ -81,11 +81,15 @@ def search_works(query: str, limit: int = 10, from_year: int | None = None,
     for w in data.get("results", []):
         oa = w.get("open_access") or {}
         best = w.get("best_oa_location") or {}
+        src = (w.get("primary_location") or {}).get("source") or {}
         doi = (w.get("doi") or "").replace("https://doi.org/", "")
         out.append({
             "title": (w.get("title") or "").strip(),
             "doi": doi,
             "year": w.get("publication_year") or 0,
+            "journal": src.get("display_name") or "",
+            "publisher": src.get("host_organization_name") or "",
+            "issn": (src.get("issn_l") or ""),
             "authors": [a.get("author", {}).get("display_name", "")
                         for a in (w.get("authorships") or [])][:5],
             "cited_by": w.get("cited_by_count") or 0,
@@ -94,6 +98,44 @@ def search_works(query: str, limit: int = 10, from_year: int | None = None,
             "landing": best.get("landing_page_url") or "",
             "is_oa": bool(oa.get("is_oa")),
             "abstract": _abstract_from_inverted(w.get("abstract_inverted_index")),
+        })
+    return out
+
+
+def search_doaj(query: str, limit: int = 10) -> list[dict]:
+    """到 DOAJ（开放获取期刊目录）里再搜一遍，专补中文期刊。
+
+    为什么加这一步：OpenAlex 以英文文献为主，中文刊基本收不进去；
+    DOAJ 收录的全是开放获取期刊，里面有《野生动物学报》这类中文刊，
+    而且文章本身就是免费公开的，点进去能直接下 PDF。
+    它对中文关键词是真能匹配的，实测「海南长臂猿」能搜到 11 篇。
+    """
+    url = ("https://doaj.org/api/search/articles/"
+           + urllib.parse.quote(query) + f"?pageSize={max(1, min(limit, 50))}")
+    data = _get(url)
+    out: list[dict] = []
+    for x in (data or {}).get("results", []):
+        b = x.get("bibjson") or {}
+        doi = ""
+        for ident in (b.get("identifier") or []):
+            if (ident.get("type") or "").lower() == "doi" and ident.get("id"):
+                doi = str(ident["id"]).replace("https://doi.org/", "").strip()
+                break
+        link = ""
+        for lk in (b.get("link") or []):
+            if lk.get("url"):
+                link = lk["url"]
+                if (lk.get("type") or "").lower() == "fulltext":
+                    break
+        if not doi and not link:
+            continue
+        out.append({
+            "title": (b.get("title") or "").strip(),
+            "year": b.get("year") or 0,
+            "journal": ((b.get("journal") or {}).get("title") or ""),
+            "doi": doi,
+            "url": ("https://doi.org/" + doi) if doi else link,
+            "lang": (b.get("journal") or {}).get("language") or [],
         })
     return out
 

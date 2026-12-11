@@ -199,40 +199,75 @@ if page == "文献管理":
             st.session_state.pop("seed_error", None)
             st.rerun()
 
-    st.subheader("一、让系统自己去搜（不花钱）")
-    st.caption("填一个题目，系统自己去学术库里搜，每条都当场核对是不是真论文，编造的当场丢掉。"
-               "库里已有过的会自动跳过，接着往下翻，直到凑够你要的条数。")
+    st.subheader("一、检索文献")
+    st.caption("一个输入框、一个按钮。选「给我链接」就只出清单，你自己下 PDF；"
+               "选「直接入库」就让系统能下的自动下、能验的自动验。")
+
     with st.form("auto_search"):
-        q = st.text_input("检索主题（英文效果更好）", value="Hainan gibbon habitat restoration")
-        c1, c2, c3 = st.columns(3)
-        lim = c1.slider("条数", 2, 10, 5)
-        fy = c2.number_input("起始年份（0 不限）", 0, 2100, 0, step=1)
-        dl = c3.checkbox("尝试下载开放获取全文", value=True)
-        c4, c5 = st.columns(2)
-        oj = c4.checkbox("只取正式期刊论文（排除预印本、会议摘要、学位论文）",
-                         value=True)
-        sc = c5.checkbox("按被引次数从高到低取（先要学界认可度高的）", value=False)
-        links_only = st.checkbox("只给我链接清单（不入库、不下载、不翻译，也不花钱）",
-                                 value=False)
-        go = st.form_submit_button("检索并校验")
-    if go and links_only:
+        q = st.text_input("检索主题（中文、英文都能填）", value="Hainan gibbon habitat restoration")
+        mode = st.radio("我要", ["给我链接清单（我自己下 PDF）", "直接入库（系统能下的自动下）"],
+                        horizontal=True)
+        lim = st.slider("要几条", 2, 10, 5)
+        with st.expander("高级选项（不勾也行）"):
+            fy = st.number_input("起始年份（0 不限）", 0, 2100, 0, step=1)
+            oj = st.checkbox("只取正式期刊论文（排除预印本、会议摘要、学位论文）", value=True)
+            sc = st.checkbox("按被引次数从高到低取（先要学界认可度高的）", value=False)
+            zh_t = st.checkbox("把英文题目翻成中文（约一次模型调用，一两分钱）", value=True)
+            dl = st.checkbox("入库时尝试下载开放获取全文", value=True)
+        go = st.form_submit_button("开始", type="primary")
+
+    if go and mode.startswith("给我链接"):
         items = search.search_works(q, limit=lim, from_year=int(fy) or None,
                                     only_journal=oj, sort_by_cited=sc,
                                     per_page=max(lim, 10))
+        zh_map = {}
+        if items and zh_t:
+            with st.spinner("正在把题目翻成中文……"):
+                try:
+                    zh_map = search.translate_titles([it["title"] for it in items])
+                except Exception:  # noqa: BLE001
+                    zh_map = {}
         if not items:
-            st.info("这个主题一条都没搜到。换个检索词，或把起始年份调早。")
+            st.info("这个主题一条都没搜到。换个词，或把起始年份调早。")
         else:
-            st.markdown(f"**{len(items)} 条链接**，点题目跳到出版社页面；学校买了库就能直接下 PDF，"
-                        "下完拖到下面「二、上传我自己的 PDF」，一次全入库。")
-            for it in items:
+            st.markdown(f"**英文期刊 {len(items)} 篇**（来源：OpenAlex 学术库，点题目跳到出版社页面）")
+            for i, it in enumerate(items):
                 doi = (it.get("doi") or "").strip()
-                name = (it.get("title") or "").strip()[:95] or "（无标题）"
+                en = (it.get("title") or "").strip()
+                zh = (zh_map.get(i) or "").strip()
+                head = zh or en[:95]
                 if doi:
-                    st.markdown(f"- [{name}](https://doi.org/{doi})")
+                    st.markdown(f"{i+1}. [{head}](https://doi.org/{doi})")
                 else:
-                    st.markdown(f"- {name}")
-                st.caption(f"　{it.get('year') or '年份未知'} 年　被引 {it.get('cited_by') or 0} 次　"
-                           f"编号 {doi or '没有（按题目去百度学术搜）'}")
+                    st.markdown(f"{i+1}. {head}")
+                if zh:
+                    st.caption(f"　英文原标题：{en[:120]}")
+                where = "　".join(x for x in [it.get("journal"), it.get("publisher")] if x)
+                st.caption(f"　{it.get('year') or '年份未知'} 年　{where or '期刊未知'}　"
+                           f"被引 {it.get('cited_by') or 0} 次　编号 {doi or '无'}")
+
+        doaj = search.search_doaj(q, limit=max(lim, 5))
+        st.markdown("**中文期刊 / 免费全文（来源：DOAJ 开放获取期刊目录 doaj.org）**")
+        if doaj:
+            st.caption("DOAJ 只收完全免费的期刊，中文的像《野生动物学报》《兽类学报》这类都在里面，"
+                       "点进去直接能下 PDF，不用学校权限。")
+            for it in doaj:
+                name = (it.get("title") or "").strip()[:95] or "（无标题）"
+                st.markdown(f"- [{name}]({it['url']})")
+                st.caption(f"　{it.get('year') or '年份未知'} 年　{it.get('journal') or '期刊未知'}"
+                           f"　编号 {it.get('doi') or '无'}")
+        else:
+            st.caption("这个主题在 DOAJ 里没有中文免费文章。")
+
+        import urllib.parse as _up
+        kw = _up.quote(q.strip())
+        st.markdown("**中文库入口（知网、万方、维普没有开放接口，只能你点进去用学校权限下）**")
+        st.caption("我负责把搜索词填好、把页面打开，你负责挑和下载；下完拖到下面「二」批量入库。")
+        b1, b2, b3, b4 = st.columns(4)
+        b1.link_button("百度学术", f"https://xueshu.baidu.com/s?wd={kw}")
+        b2.link_button("中国知网", f"https://kns.cnki.net/kns8s/defaultresult/index?kw={kw}")
+        b3.link_button("万方", f"https://s.wanfangdata.com.cn/paper?q={kw}")
+        b4.link_button("维普", f"https://qikan.cqvip.com/Qikan/Search/Index?key={kw}")
     elif go:
         with st.spinner("正在检索与校验……"):
             res = search.harvest(q, lim, dl, int(fy) or None, store=store,

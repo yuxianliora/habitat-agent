@@ -1874,6 +1874,7 @@ else:
                 try:
                     st.session_state["cross_r"] = eval_cross.cross_check(
                         store, [_pk], llm_mod.get_cross_llm(), _nch)
+                    st.session_state["cross_r_doc"] = _pk
                 except Exception as exc:  # noqa: BLE001
                     st.error(f"没跑成：{type(exc).__name__}: {exc}")
         _r = st.session_state.get("cross_r")
@@ -1896,7 +1897,9 @@ else:
                        for s, rel, o in _r["only_second"][:20]])
             if _tab:
                 st.dataframe(_tab, use_container_width=True, hide_index=True)
-                st.markdown("**人工裁定分歧**：点一下就把这条写进标准答案，"
+                _rdoc = st.session_state.get("cross_r_doc", _pk)
+                st.markdown(f"**人工裁定分歧**（依据：《{_ct.get(_rdoc, _rdoc)[:40]}》）："
+                            "翻原文看一遍，点一下就把这条写进标准答案，"
                             "以后评测按你的裁定算，不再问模型。")
                 _items = ([("只有主模型抽到", s, rel, o) for s, rel, o in _r["only_main"][:10]]
                           + [("只有第二个模型抽到", s, rel, o)
@@ -1910,14 +1913,14 @@ else:
                         _bx, _by = st.columns(2)
                         if _bx.button("我看过原文了：这条对", key=f"cxok_{_i}",
                                       use_container_width=True):
-                            store.add_gold({"doc_id": _pk, "s_name": _s, "rel": _rel,
+                            store.add_gold({"doc_id": _rdoc, "s_name": _s, "rel": _rel,
                                             "o_name": _o, "gold": 1,
                                             "note": "交叉验证分歧，人工裁定：对"})
                             flush_store()
                             st.success("已存进标准答案。")
                         if _by.button("我看过原文了：这条错", key=f"cxno_{_i}",
                                       use_container_width=True):
-                            store.add_gold({"doc_id": _pk, "s_name": _s, "rel": _rel,
+                            store.add_gold({"doc_id": _rdoc, "s_name": _s, "rel": _rel,
                                             "o_name": _o, "gold": 0,
                                             "note": "交叉验证分歧，人工裁定：错"})
                             flush_store()

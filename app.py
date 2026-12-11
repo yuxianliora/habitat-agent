@@ -57,6 +57,11 @@ def _pipe_worker(job: dict) -> None:
         mark = "失败" if cnt < 0 else ("本次跳过" if status == "skipped" else f"{cnt} 条")
         lines.append(f"[{time.time() - t0:6.1f}s] ✔ {zh} 这一步完成：{mark}")
 
+    try:                     # 记下开跑前库里已有的证据，用于“删掉这次新抽的”
+        job["before"] = {c["claim_id"] for c in store.list_claims()}
+    except Exception:        # noqa: BLE001
+        job["before"] = set()
+
     try:
         res = pipeline.run_pipeline(job["docs"], store=store, llm=job["client"],
                                     force=job["force"], on_stage=on_stage, on_log=log,
@@ -70,6 +75,18 @@ def _pipe_worker(job: dict) -> None:
                 job["n_edges"] = pipeline.rebuild_edges(store)
             except Exception as e:  # noqa: BLE001
                 log(f"关系边重建没成功（{type(e).__name__}: {e}），抽取结果已经存好了")
+        if job.get("purge"):
+            # 用户点了“停下并删掉这次抽的”：只删本次新出现的证据，开跑前就有的不动
+            fresh = [c["claim_id"] for c in store.list_claims()
+                     if c["claim_id"] not in (job.get("before") or set())]
+            n_del = store.delete_claims(fresh) if hasattr(store, "delete_claims") else 0
+            try:
+                job["n_edges"] = pipeline.rebuild_edges(store)
+            except Exception:  # noqa: BLE001
+                pass
+            job["purged"] = n_del
+            log(f"已删掉这次新抽的 {n_del} 条证据，关系边按剩下的证据重建好了")
+            job["cancelled"] = True
         if hasattr(store, "flush_now"):
             store.flush_now()
         log("流水线结束" if not job["cancelled"] else "已停止，抽到的证据都保留在库里")
@@ -99,10 +116,19 @@ def _pipe_live() -> None:
     st.progress(1.0 if job["finished"] else min(done / n, 1.0), text=bar_text)
 
     if not job["finished"]:
-        if st.button("⏹ 立即停止（已抽到的证据都留着）", type="secondary"):
+        c1, c2 = st.columns([1, 1])
+        if c1.button("⏹ 立即停止（已抽到的证据都留着）", type="secondary"):
             job["stop"].set()
             st.rerun(scope="fragment")
-        st.caption("点上面这个按钮就在下一小步停下来；不用等它跑完，也不用去右上角找 Stop。")
+        if c2.button("⏹ 停下并删掉这次抽的", type="secondary"):
+            job["stop"].set()
+            job["purge"] = True
+            st.rerun(scope="fragment")
+        st.caption("左边那个只是停手，已经抽到的留着；右边那个停手之后，把**这次跑出来**的证据也一起删掉"
+                   "（开跑前就有的不动）。两个都在下一小步生效，不用等它跑完。")
+    elif job.get("purged"):
+        st.warning(f"已停止，并删掉这次新抽的 {job['purged']} 条证据。"
+                   "开跑前库里已有的证据一条没动，关系边已按剩下的证据重建。")
     elif job["cancelled"]:
         st.warning("已按你的要求停止。已经抽到并写进库的，全都留着；"
                    "下次再点开始会跳过这些，不会重复花钱。")
@@ -837,6 +863,64 @@ if page == "文献管理":
     job = st.session_state.get("pipe_job")
     if job:
         _pipe_live()
+
+    st.divider()
+    st.subheader("六、看看这篇抽到了什么（不对的直接删）")
+    lit_all = store.list_literature()
+    with_claims = [(x, len(store.list_claims(doc_id=x["doc_id"]))) for x in lit_all]
+    with_claims = [(x, n) for x, n in with_claims if n]
+    if not with_claims:
+        st.caption("库里还没有抽出来的证据。先在上面跑一次流水线。")
+    else:
+        dlabel = {x["doc_id"]: f"{x.get('title_zh') or x['title']}｜证据 {n} 条"
+                  for x, n in with_claims}
+        pick_doc = st.selectbox("选一篇，看它到底抽出了什么", [x["doc_id"] for x, _ in with_claims],
+                                format_func=lambda k: dlabel.get(k, k))
+        cl = store.list_claims(doc_id=pick_doc)
+        ST_ZH = {"pending": "待确认", "conflict": "说法打架",
+                 "expert_approved": "已确认", "expert_rejected": "已作废"}
+
+        def _cl_label(c: dict) -> str:
+            q = (c.get("quote") or "").replace("\n", " ")
+            q = q if len(q) <= 36 else q[:36] + "…"
+            return (f"{ST_ZH.get(c['review_status'], c['review_status'])}"
+                    f"｜{c.get('evidence_level') or '-'} {float(c.get('confidence') or 0):.2f}"
+                    f"｜{c['s_name']} —{c['rel']}→ {c['o_name']}｜“{q}”")
+
+        cnt = {}
+        for c in cl:
+            cnt[ST_ZH.get(c["review_status"], c["review_status"])] = \
+                cnt.get(ST_ZH.get(c["review_status"], c["review_status"]), 0) + 1
+        st.caption("这篇一共 " + str(len(cl)) + " 条证据：" +
+                   "、".join(f"{k} {v} 条" for k, v in cnt.items()))
+        st.dataframe(
+            [{"序号": i, "状态": ST_ZH.get(c["review_status"], c["review_status"]),
+              "等级": c.get("evidence_level") or "-",
+              "分数": round(float(c.get("confidence") or 0), 2),
+              "主语": c["s_name"], "关系": c["rel"], "宾语": c["o_name"],
+              "页": c.get("page") or "-", "章节": c.get("section") or "-",
+              "依据的原文": (c.get("quote") or "")[:80]}
+             for i, c in enumerate(cl, 1)],
+            use_container_width=True, hide_index=True, height=min(420, 60 + 35 * len(cl)),
+        )
+        sel = st.multiselect("勾出要删的那几条（可多选，勾完点右边的按钮）",
+                             [c["claim_id"] for c in cl], format_func=lambda k: _cl_label(
+                                 next(c for c in cl if c["claim_id"] == k)))
+        cA, cB = st.columns([1, 1])
+        if cA.button(f"删掉勾中的 {len(sel)} 条", disabled=not sel):
+            n = store.delete_claims(sel) if hasattr(store, "delete_claims") else 0
+            pipeline.rebuild_edges(store)
+            flush_store()
+            st.success(f"删掉了 {n} 条证据，关系边已按剩下的证据重建。")
+            st.rerun()
+        with cB.expander(f"危险：删掉这篇抽到的全部 {len(cl)} 条"):
+            sure = st.checkbox("我确认全删，删了不可恢复")
+            if st.button("确认全删", disabled=not sure):
+                n = store.delete_claims([c["claim_id"] for c in cl])
+                pipeline.rebuild_edges(store)
+                flush_store()
+                st.success(f"删掉了 {n} 条证据，关系边已重建。")
+                st.rerun()
 
     if st.session_state.get("run_id"):
         st.subheader("运行日志")

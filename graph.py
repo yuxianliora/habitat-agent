@@ -289,6 +289,17 @@ class SQLiteStore:
             sql = "UPDATE claim SET " + ",".join(f"{k}=?" for k in sets) + " WHERE claim_id=?"
             c.execute(sql, (*sets.values(), claim_id))
 
+    def delete_claims(self, claim_ids: list[str]) -> int:
+        """彻底删掉几条证据。删完记得重建关系边，否则边上还留着它们的编号。"""
+        if not claim_ids:
+            return 0
+        n = 0
+        with self._conn() as c:
+            for cid in claim_ids:
+                cur = c.execute("DELETE FROM claim WHERE claim_id=?", (cid,))
+                n += cur.rowcount or 0
+        return n
+
     # ---------------------------------------------------------- 知识层
     def upsert_entity(self, name: str, etype: str, props: dict | None = None,
                       source: str = "literature") -> str:

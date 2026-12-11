@@ -274,6 +274,44 @@ def download_pdf(url: str, dest: pathlib.Path, max_mb: int = 25) -> tuple[pathli
         return None, f"网络失败：{e}"
 
 
+_QUOTE_SYSTEM = """你是学术文献句子翻译助手。把用户给的英文原文句子逐条译成通顺、准确的中文。
+要求：
+1) 忠实原意，不增不减，不要概括；
+2) 物种中文名用通行叫法（Hainan gibbon→海南长臂猿，Nomascus hainanus→海南长臂猿）；
+3) 地名用通行中文（Hainan→海南，Bawangling→霸王岭，Limu Mountain→黎母山）；
+4) 专业术语用国内文献常用译法（canopy cover→郁闭度，habitat restoration→生境修复，
+   food plant→食源植物，corridor→廊道，home range→家域）；
+5) 保留数字、单位、年份；
+6) 只输出 JSON，不要任何解释。
+输出格式：{"translations":[{"i":0,"zh":"中文句子"},{"i":1,"zh":"中文句子"}]}"""
+
+
+def translate_lines_dbg(lines: list[str]) -> tuple[dict[int, str], str]:
+    """把若干条原文句子译成中文，返回 {序号: 中文} 和失败原因。批量一次调用。"""
+    if not lines:
+        return {}, ""
+    try:
+        import llm
+        if llm.get_llm().mode != "openai":
+            return {}, f"当前抽取模式是 {llm.get_llm().mode}，没配模型就不翻译"
+        user = "句子列表：\n" + "\n".join(f"{i}. {t}" for i, t in enumerate(lines))
+        data = llm.json_chat(_QUOTE_SYSTEM, user, max_tokens=160 + 120 * len(lines))
+    except Exception as e:  # noqa: BLE001
+        return {}, f"{type(e).__name__}: {e}"
+    if not isinstance(data, dict) or not data.get("translations"):
+        return {}, f"模型返回里没有 translations 字段：{str(data)[:160]}"
+    out: dict[int, str] = {}
+    for it in (data.get("translations") or []):
+        try:
+            i = int(it.get("i"))
+            zh = (it.get("zh") or "").strip()
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if zh:
+            out[i] = zh
+    return out, "" if out else "解析后一条都没拿到"
+
+
 _ZH_SYSTEM = """你是学术文献标题翻译助手。把用户给的英文论文标题逐条译成简洁、准确的中文标题。
 要求：
 1) 物种中文名用通行叫法（Hainan gibbon→海南长臂猿，Nomascus hainanus→海南长臂猿）；

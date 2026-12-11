@@ -880,12 +880,41 @@ if page == "文献管理":
         ST_ZH = {"pending": "待确认", "conflict": "说法打架",
                  "expert_approved": "已确认", "expert_rejected": "已作废"}
 
+        mode = st.radio("英文文献和依据原文怎么显示",
+                        ["英文原文（不翻译，不花钱）", "中英对照", "只看中文翻译"],
+                        horizontal=True)
+        zh_cache = st.session_state.setdefault("quote_zh", {})
+        if mode != "英文原文（不翻译，不花钱）":
+            missing = [c for c in cl if (c["claim_id"], c.get("quote") or "") not in zh_cache]
+            if missing:
+                if st.button(f"把这篇的原文句子翻成中文（{len(missing)} 句，一次模型调用）"):
+                    with st.spinner("正在翻译……"):
+                        got, err = search.translate_lines_dbg(
+                            [c.get("quote") or "" for c in missing])
+                    if err:
+                        st.warning(f"没翻成：{err}")
+                    else:
+                        for j, c in enumerate(missing):
+                            zh_cache[(c["claim_id"], c.get("quote") or "")] = got.get(j, "")
+                        st.session_state["quote_zh"] = zh_cache
+                        st.rerun()
+                st.caption("翻过的会记住，换页面回来不用再翻，也不会重复花钱。")
+
+        def _q(c: dict, n: int = 80) -> str:
+            en = (c.get("quote") or "").replace("\n", " ")
+            zh = zh_cache.get((c["claim_id"], c.get("quote") or ""), "")
+            if mode == "只看中文翻译":
+                return (zh or "（这句还没翻）")[:n]
+            if mode == "中英对照":
+                return (f"{en[:n]}　／　{zh[:n]}" if zh else en[:n])
+            return en[:n]
+
         def _cl_label(c: dict) -> str:
             q = (c.get("quote") or "").replace("\n", " ")
             q = q if len(q) <= 36 else q[:36] + "…"
             return (f"{ST_ZH.get(c['review_status'], c['review_status'])}"
                     f"｜{c.get('evidence_level') or '-'} {float(c.get('confidence') or 0):.2f}"
-                    f"｜{c['s_name']} —{c['rel']}→ {c['o_name']}｜“{q}”")
+                    f"｜{c['s_name']} —{c['rel']}→ {c['o_name']}｜“{_q(c, 36)}”")
 
         cnt = {}
         for c in cl:
@@ -899,7 +928,7 @@ if page == "文献管理":
               "分数": round(float(c.get("confidence") or 0), 2),
               "主语": c["s_name"], "关系": c["rel"], "宾语": c["o_name"],
               "页": c.get("page") or "-", "章节": c.get("section") or "-",
-              "依据的原文": (c.get("quote") or "")[:80]}
+              "依据的原文": _q(c, 120)}
              for i, c in enumerate(cl, 1)],
             use_container_width=True, hide_index=True, height=min(420, 60 + 35 * len(cl)),
         )

@@ -259,6 +259,32 @@ def bootstrap():
 
 
 store = bootstrap()
+
+# ---------------- 访客自己的 key（不填就用站长配好的那把，花钱算站长的）
+st.session_state.setdefault("my_base", "https://api.deepseek.com")
+st.session_state.setdefault("my_model", "deepseek-chat")
+with st.sidebar.expander("用我自己的 API Key（不想花站长的钱就填这里）"):
+    st.caption("只存在你这次浏览会话里，刷新就没了；不写进代码、别人看不到。"
+               "不填就用站长那把，费用算站长的。")
+    st.text_input("API Key", type="password", key="my_key")
+    st.text_input("接口地址", key="my_base",
+                  help="DeepSeek 是 https://api.deepseek.com；豆包方舟、OpenAI 兼容都行。")
+    st.text_input("模型名", key="my_model", help="DeepSeek 填 deepseek-chat；豆包填接入点 ID。")
+    kc1, kc2 = st.columns(2)
+    if kc1.button("用这个 key", use_container_width=True):
+        llm_mod.set_runtime(st.session_state.get("my_key", ""),
+                            st.session_state.get("my_base", ""),
+                            st.session_state.get("my_model", ""))
+        st.rerun()
+    if kc2.button("改回站长的", use_container_width=True):
+        st.session_state["my_key"] = ""
+        llm_mod.set_runtime("", "", "")
+        st.rerun()
+
+if st.session_state.get("my_key"):
+    llm_mod.set_runtime(st.session_state.get("my_key", ""),
+                        st.session_state.get("my_base", ""),
+                        st.session_state.get("my_model", ""))
 client = llm_mod.get_llm()
 
 

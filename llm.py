@@ -11,11 +11,35 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import urllib.error
 import urllib.request
 
 import config
 import ontology
+
+# 访客自带的 key / 接口地址 / 模型名。
+# 放在线程局部里：Streamlit 每个浏览器会话各跑各的线程，所以 A 填的 key 不会串给 B 用，
+# 也不落盘、不写进代码库。没填就一律用站长配在 secrets 里的那把。
+_TLS = threading.local()
+
+
+def set_runtime(key: str = "", base: str = "", model: str = "") -> None:
+    """登记这次会话要用的 key。传空字符串就等于改回站长的配置。"""
+    _TLS.key = (key or "").strip()
+    _TLS.base = (base or "").strip()
+    _TLS.model = (model or "").strip()
+    # 单例缓存里存着旧的 mode，配置一变就得丢掉，否则填了 key 还在走 mock
+    globals()["_default"] = None
+
+
+def _rt(name: str, default: str = "") -> str:
+    return getattr(_TLS, name, "") or default
+
+
+def runtime_active() -> bool:
+    """这次会话是不是在用访客自己的 key。"""
+    return bool(_rt("key"))
 
 
 # ------------------------------------------------------------------ 工具
@@ -162,16 +186,16 @@ def reset_usage() -> None:
 
 def _openai_chat(messages: list[dict], max_tokens: int = 1200) -> str:
     payload = {
-        "model": config.LLM_MODEL,
+        "model": _rt("model", config.LLM_MODEL),
         "messages": messages,
         "temperature": config.LLM_TEMPERATURE,
         "max_tokens": max_tokens,
     }
     headers = {
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {config.LLM_API_KEY}",
+        "Authorization": f"Bearer {_rt('key', config.LLM_API_KEY)}",
     }
-    resp = _post_json(f"{config.LLM_BASE_URL.rstrip('/')}/chat/completions",
+    resp = _post_json(f"{_rt('base', config.LLM_BASE_URL).rstrip('/')}/chat/completions",
                       payload, headers, config.LLM_TIMEOUT)
     usage = resp.get("usage") or {}
     USAGE["calls"] += 1
@@ -195,7 +219,8 @@ def _relation_desc() -> str:
 
 class LLM:
     def __init__(self, mode: str | None = None):
-        self.mode = (mode or config.LLM_MODE).lower()
+        # 访客自己填了 key，就必须走真实接口，不能因为站长配的是 mock 就把他按在 mock 上
+        self.mode = "openai" if runtime_active() else (mode or config.LLM_MODE).lower()
         self.last_raw = ""       # 上一次模型原始返回，抽空时用来查“为什么一条都没抽到”
 
     def extract_triples(self, text: str, context: str = "") -> list[dict]:

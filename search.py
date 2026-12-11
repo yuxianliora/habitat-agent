@@ -327,7 +327,9 @@ _PASSAGE_SYSTEM = """你是学术文献段落翻译助手。用户会给若干�
    food plant→食源植物，corridor→廊道，habitat restoration→生境修复，
    secondary forest→次生林）；
 6) 保留数字、单位、年份、经纬度、图表编号；
-7) 只输出 JSON，不要任何解释。
+7) 必须逐句译完：原文有几句话，译文就有几句话，不许省略、不许概括、不许合并句子，
+   连“Materials and methods / Study area”这类小标题也要译出来，漏译视为错误；
+8) 只输出 JSON，不要任何解释。
 输出格式：{"translations":[{"i":0,"zh":"第一段中文"},{"i":1,"zh":"第二段中文"}]}"""
 
 

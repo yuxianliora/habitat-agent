@@ -15,7 +15,10 @@ import urllib.parse
 
 import streamlit as st
 
+import config
+import docget
 import pipeline
+import verify
 
 # 状态 → 徽章（全中文，不用 pending / suspicious 这类英文）
 BADGE = {
@@ -142,7 +145,9 @@ def render(store) -> None:
         return
 
     st.caption("每篇三个按钮：**打开论文**（当场证明这篇是真的）、**看原文**（PDF 直接在页面里翻）、"
-               "**删除**（点两下：先点删除，再点确认，连正文和证据一起清掉）。")
+               "**下载**（文件存在本站，点一下就得，别人点也不会失败）。"
+               "还只有题录的，按钮是「让本站去抓免费全文」，抓到了自动补进库。"
+               "删除要连点两下：先点删除，再点确认。")
 
     for lit in lits:
         doc_id = lit["doc_id"]
@@ -173,7 +178,8 @@ def render(store) -> None:
             st.caption("　·　".join(bits))
             if not file_ok:
                 st.caption("　为什么没正文：出版社要订阅才能看，系统只下免费的合法版本，不下盗版。"
-                           "补法：点「打开论文」用学校权限下载 PDF，再到上面「二、上传我自己的 PDF」拖进来。")
+                           "补法有两个：点右边「让本站去抓免费全文」让服务器替你下；"
+                           "或者点「打开论文」用学校权限下载 PDF，回来拖进「二、上传我自己的 PDF」。")
 
             if doi:
                 st.caption(f"论文编号：`{doi}`")
@@ -197,6 +203,56 @@ def render(store) -> None:
 
             if synthetic:
                 st.warning("这是演示用合成文本，留着会被当成证据，删掉它。")
+
+            # 第三个按钮位：有文件就给本站直发的下载，没文件就让本站去抓
+            if file_ok:
+                try:
+                    size = pathlib.Path(path).stat().st_size
+                except OSError:
+                    size = 0
+                if 0 < size < docget.MAX_BYTES:
+                    b3.download_button(
+                        "⬇ 下载（本站直发）",
+                        data=pathlib.Path(path).read_bytes(),
+                        file_name=pathlib.Path(path).name,
+                        mime="application/pdf" if is_pdf else "text/plain",
+                        use_container_width=True, key=f"dl_{doc_id}",
+                        help="文件已经存在本站服务器上，点一下直接给你，"
+                             "不经过出版社，所以不会出现「下载失败」。")
+                else:
+                    b3.caption("文件太大，没做站内直发")
+            elif doi:
+                if b3.button("🔎 让本站去抓免费全文", key=f"grab_{doc_id}",
+                             use_container_width=True,
+                             help="本站去问 Unpaywall 这篇有没有合法的免费版本，有就替你下来存进库里。"):
+                    with st.spinner("正在问有没有免费版本，并下载……"):
+                        data, used, err = docget.grab_for(doi)
+                    if data:
+                        suffix = ".pdf" if data[:4] == b"%PDF" else ".bin"
+                        dst = config.DOC_DIR / f"{doc_id}{suffix}"
+                        dst.write_bytes(data)
+                        store.upsert_literature({
+                            "doc_id": doc_id,
+                            "title": lit.get("title") or doc_id,
+                            "doi": doi, "year": lit.get("year") or 0,
+                            "source": lit.get("source") or "auto_download",
+                            "verify_status": lit.get("verify_status") or "verified",
+                            "verify_reason": lit.get("verify_reason") or "正文由本站自动抓取",
+                            "path": str(dst),
+                            "file_hash": verify.file_sha256(dst),
+                            "title_sim": lit.get("title_sim") or 0,
+                        })
+                        _save_back(store)
+                        st.session_state["lit_msg"] = (
+                            f"抓到并存进库了（{len(data)//1024} KB，来源 {used[:60]}）。"
+                            "这篇现在有正文，去「五、运行抽取流水线」就能抽证据。")
+                    else:
+                        st.session_state["lit_msg"] = (
+                            f"没抓到：{err}。这种只能点「打开论文」用学校权限下，"
+                            "回来拖进「二、上传我自己的 PDF」。")
+                    st.rerun()
+            else:
+                b3.caption("没有论文编号，站内抓不了")
 
             _stage = st.session_state.get(f"del_stage_{doc_id}", 0)
             if _stage == 0:

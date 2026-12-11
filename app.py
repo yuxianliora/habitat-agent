@@ -964,7 +964,7 @@ if page == "文献管理":
               "主语": c["s_name"], "关系": _rel(c), "宾语": c["o_name"],
               "页": c.get("page") or "-", "章节": _sec(c),
               "为什么是这个状态": _why(c),
-              "依据（摘要，完整段落见下）": _q(c, 50)}
+              "依据句（截短版，完整原文见下方“原文对照”）": _q(c, 90)}
              for i, c in enumerate(cl, 1)],
             use_container_width=True, hide_index=True, height=min(420, 60 + 35 * len(cl)),
         )
@@ -981,37 +981,66 @@ if page == "文献管理":
             """PDF 抽出来的文字换行乱七八糟，先压成一行再比对。"""
             return " ".join((x or "").split())
 
-        def _para(c: dict) -> tuple[str, str, str, bool]:
-            """返回（前文, 依据句, 后文, 是否在原文中找到这句）。
-            找不到就说明模型给的引文和原文对不上，这条基本该作废。"""
+        def _find_span(body: str, q: str) -> tuple[int, int]:
+            """在原文里定位依据句。先逐字找，找不到再用开头 60 字模糊找一次
+            （模型抄原句时常改一两个标点/单复数）。返回（起点, 长度），长度 0 = 没找到。"""
+            if not body or not q:
+                return -1, 0
+            i = body.find(q)
+            if i >= 0:
+                return i, len(q)
+            i = body.lower().find(q.lower())
+            if i >= 0:
+                return i, len(q)
+            probe = q[:60]
+            if len(probe) >= 20:
+                k = body.lower().find(probe.lower())
+                if k >= 0:
+                    return k, min(len(q), len(body) - k)
+            return -1, 0
+
+        def _para(c: dict, whole: bool = False) -> tuple[str, str, str, bool]:
+            """返回（前文, 依据句, 后文, 是否真在原文里找到）。
+            whole=True 给整块全文（你要连着上下文看就选这个）；
+            whole=False 只给这句前后几句。"""
             body = _nws((chunks.get(c.get("chunk_id") or "") or {}).get("text"))
             q = _nws(c.get("quote"))
-            if not body or not q:
-                return "", q, "", False
-            i = body.find(q)
+            i, ln = _find_span(body, q)
             if i < 0:
-                i = body.lower().find(q.lower())
-            if i < 0:
-                head = body[:700] + ("…" if len(body) > 700 else "")
-                return head, q, "", False
-            real = body[i:i + len(q)]
-            start = max(0, i - 380)
-            for sep in (". ", "? ", "! ", "。” ", "。 "):
+                head = body[:2500] if whole else body[:700]
+                tail = "…" if len(body) > len(head) else ""
+                return head + tail, q, "", False
+            if whole:
+                pre = ("…" if i > 0 else "") + body[:i]
+                post = body[i + ln:] + ("…" if i + ln < len(body) else "")
+                return pre, body[i:i + ln], post, True
+            start = max(0, i - 600)
+            for sep in (". ", "? ", "! ", "。", "；"):
                 k = body.rfind(sep, start, i)
                 if k >= 0:
                     start = k + len(sep)
                     break
-            end = min(len(body), i + len(q) + 380)
+            end = min(len(body), i + ln + 600)
             cut = -1
-            for sep in (". ", "? ", "! ", "。” ", "。 "):
-                j = body.find(sep, i + len(q), end)
+            for sep in (". ", "? ", "! ", "。", "；"):
+                j = body.find(sep, i + ln, end)
                 if j >= 0 and (cut < 0 or j < cut):
                     cut = j + len(sep)
             if cut > 0:
                 end = cut
             pre = ("…" if start > 0 else "") + body[start:i]
-            post = body[i + len(q):end] + ("…" if end < len(body) else "")
-            return pre, real, post, True
+            post = body[i + ln:end] + ("…" if end < len(body) else "")
+            return pre, body[i:i + ln], post, True
+
+        def _hl(pre: str, real: str, post: str) -> str:
+            """把原文排出来，依据句用黄底加粗标出来，一眼能扫到。"""
+            def e(x: str) -> str:
+                return (x or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+            return ("<div style='line-height:2.0;font-size:15px'>" + e(pre)
+                    + "<mark style='background:#ffe066;color:#111;font-weight:700;"
+                      "padding:2px 4px;border-radius:3px;box-shadow:0 0 0 2px #ffd43b'>"
+                    + e(real) + "</mark>" + e(post) + "</div>")
 
         def _mk(x: str) -> str:
             """原文偶尔带 * _ [ 这些符号，交给 markdown 前先转义，别被吃掉。"""
@@ -1021,10 +1050,16 @@ if page == "文献管理":
 
         doc_title = next((x.get("title_zh") or x["title"] for x, _ in with_claims
                           if x["doc_id"] == pick_doc), pick_doc)
-        st.markdown("**原文段落**：加粗的那几句就是模型抽出来当依据的原句，前后是它所在的那一段上下文。")
-        how = st.radio("原文看多少", ["整段全展开（往下翻就行）", "只看我选的一条"],
+        lit_now = next((x for x, _ in with_claims if x["doc_id"] == pick_doc), {})
+        st.divider()
+        st.markdown("### 原文对照（黄底加粗那句＝模型选来当依据的原句）")
+        st.caption("上面表格里的“依据”只是截短的一句话，判断对错一定要看这里：整块原文连着上下文，"
+                   "依据句高亮成黄色。觉得对不上就照原话记下来，再到下面删。")
+        how = st.radio("怎么看原文",
+                       ["一条一条看（推荐：只看某一条的上下文）", "这篇的全部证据都铺开"],
                        horizontal=True, key="para_how")
-        if how == "只看我选的一条":
+        whole = st.checkbox("显示它所在那一整块的全文（不勾＝只显示这句前后几句）", value=True)
+        if how.startswith("一条一条"):
             kk = st.selectbox("看第几条", list(range(1, len(cl) + 1)),
                               format_func=lambda i: _cl_label(cl[i - 1]), key="para_pick")
             show_ids = {cl[kk - 1]["claim_id"]}
@@ -1035,23 +1070,30 @@ if page == "文献管理":
         for i, c in enumerate(cl, 1):
             if c["claim_id"] not in show_ids:
                 continue
-            pre, real, post, found = _para(c)
+            pre, real, post, found = _para(c, whole=whole)
             ch_now = chunks.get(c.get("chunk_id") or "") or {}
-            head = (f"第 {i} 条 · {ST_ZH.get(c['review_status'], c['review_status'])}"
+            head = (f"**第 {i} 条** · {ST_ZH.get(c['review_status'], c['review_status'])}"
                     f" · {_lv(c)} · {c['s_name']} —{_rel(c)}→ {c['o_name']}"
                     f" · 第 {c.get('page') or '-'} 页 · {_sec(c)}")
             if n_chunks:
                 head += f" · 全文第 {ch_now.get('seq') or '?'} 块（共 {n_chunks} 块）"
             st.markdown(head)
+            st.caption(f"出处：《{doc_title}》· {_sec(c)} · 第 {c.get('page') or '-'} 页"
+                       f" · 为什么是{ST_ZH.get(c['review_status'], c['review_status'])}：{_why(c)}")
             if not found:
-                st.caption("⚠ 模型给的那句引文在这篇原文里找不到（这就是它被判作废的原因）。下面是它所在那块原文的开头，你自己看：")
-                st.markdown("> " + _mk(pre))
+                st.warning("⚠ 模型给的那句引文在这篇原文里找不到（这就是它被判作废的原因）。"
+                           "下面是它所在那一块的原文，你自己扫一眼有没有这个说法：")
+                st.markdown("> " + pre)
+                st.markdown("它声称的依据句：「" + real + "」")
             else:
-                st.markdown(_mk(pre) + " **" + _mk(real) + "** " + _mk(post))
+                st.markdown(_hl(pre, real, post), unsafe_allow_html=True)
                 zh = zh_cache.get((c["claim_id"], c.get("quote") or ""), "")
                 if zh:
-                    st.caption("依据句中文：" + zh)
-            st.caption(f"出处：《{doc_title}》· {_sec(c)} · 第 {c.get('page') or '-'} 页")
+                    st.info("依据句中文：" + zh)
+            if how.startswith("一条一条"):
+                doi = (lit_now.get("doi") or "").strip()
+                if doi:
+                    st.link_button("打开这篇原文（DOI 链接）", "https://doi.org/" + doi)
             st.divider()
 
         def _del_and_refresh(ids: list[str], what: str) -> None:

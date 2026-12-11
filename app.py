@@ -503,6 +503,8 @@ if page == "文献管理":
                 dst = config.DOC_DIR / up.name
                 tmp = dst.with_name(f"{dst.stem}.__upload__{dst.suffix}")
                 try:
+                    # 容器刚重启时目录可能还没建好，先确保存在再写，否则会报“No such file”
+                    dst.parent.mkdir(parents=True, exist_ok=True)
                     tmp.write_bytes(up.getbuffer())
                     result = verify.verify_uploaded_file(tmp)
                 except Exception as e:  # noqa: BLE001

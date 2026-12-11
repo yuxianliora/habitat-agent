@@ -900,6 +900,22 @@ if page == "文献管理":
                         st.rerun()
                 st.caption("翻过的会记住，换页面回来不用再翻，也不会重复花钱。")
 
+        def _rel(c: dict) -> str:
+            """关系在界面上一律给中文：DISTRIBUTED_IN 就写“分布于”。"""
+            return ontology.REL_LABEL.get(c["rel"], c["rel"])
+
+        _SEC_ZH_APP = {"abstract": "摘要", "introduction": "引言", "intro": "引言",
+                       "methods": "方法", "method": "方法", "results": "结果",
+                       "discussion": "讨论", "conclusion": "结论", "body": "正文"}
+
+        def _sec(c: dict) -> str:
+            s = (c.get("section") or "body").strip()
+            return _SEC_ZH_APP.get(s.lower(), s)
+
+        def _lv(c: dict) -> str:
+            lv = c.get("evidence_level") or "-"
+            return {"L1": "L1 强", "L2": "L2 中", "reject": "太弱"}.get(lv, lv)
+
         def _q(c: dict, n: int = 80) -> str:
             en = (c.get("quote") or "").replace("\n", " ")
             zh = zh_cache.get((c["claim_id"], c.get("quote") or ""), "")
@@ -913,8 +929,8 @@ if page == "文献管理":
             q = (c.get("quote") or "").replace("\n", " ")
             q = q if len(q) <= 36 else q[:36] + "…"
             return (f"{ST_ZH.get(c['review_status'], c['review_status'])}"
-                    f"｜{c.get('evidence_level') or '-'} {float(c.get('confidence') or 0):.2f}"
-                    f"｜{c['s_name']} —{c['rel']}→ {c['o_name']}｜“{_q(c, 36)}”")
+                    f"｜{_lv(c)} {float(c.get('confidence') or 0):.2f}"
+                    f"｜{c['s_name']} —{_rel(c)}→ {c['o_name']}｜“{_q(c, 36)}”")
 
         cnt = {}
         for c in cl:
@@ -924,10 +940,10 @@ if page == "文献管理":
                    "、".join(f"{k} {v} 条" for k, v in cnt.items()))
         st.dataframe(
             [{"序号": i, "状态": ST_ZH.get(c["review_status"], c["review_status"]),
-              "等级": c.get("evidence_level") or "-",
+              "等级": _lv(c),
               "分数": round(float(c.get("confidence") or 0), 2),
-              "主语": c["s_name"], "关系": c["rel"], "宾语": c["o_name"],
-              "页": c.get("page") or "-", "章节": c.get("section") or "-",
+              "主语": c["s_name"], "关系": _rel(c), "宾语": c["o_name"],
+              "页": c.get("page") or "-", "章节": _sec(c),
               "依据的原文": _q(c, 120)}
              for i, c in enumerate(cl, 1)],
             use_container_width=True, hide_index=True, height=min(420, 60 + 35 * len(cl)),

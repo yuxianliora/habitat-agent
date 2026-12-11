@@ -41,24 +41,35 @@ def _abstract_from_inverted(inv: dict | None) -> str:
 
 def search_works(query: str, limit: int = 10, from_year: int | None = None,
                  only_open_access: bool = True, page: int = 1,
-                 per_page: int | None = None) -> list[dict]:
+                 per_page: int | None = None,
+                 only_journal: bool = True, sort_by_cited: bool = False) -> list[dict]:
     """按主题检索，返回候选清单。
 
     page 从 1 开始，用来往后翻：同一个检索词第 1 页永远是同一批，
     第 2、3 页才是新的，所以想持续拿到没见过的文献就得翻页。
+
+    only_journal=True 时只要期刊论文（正文 article 和综述 review），
+    预印本、会议摘要、学位论文、数据集、书籍章节一律不取——这些东西
+    没经过期刊同行评审，拿来当证据会被评委追着问。
+    sort_by_cited=True 时按被引次数从高到低取，先捞学界认可度高的。
     """
     filters = []
     if from_year:
         filters.append(f"from_publication_date:{from_year}-01-01")
     if only_open_access:
         filters.append("is_oa:true")
+    if only_journal:
+        filters.append("type:article|review")
     params = {
         "search": query,
         "per-page": str(per_page or max(1, min(limit, 25))),
         "page": str(max(1, page)),
         "select": "id,doi,title,publication_year,authorships,open_access,"
-                  "best_oa_location,primary_location,cited_by_count,abstract_inverted_index",
+                  "best_oa_location,primary_location,type,cited_by_count,"
+                  "abstract_inverted_index",
     }
+    if sort_by_cited:
+        params["sort"] = "cited_by_count:desc"
     if filters:
         params["filter"] = ",".join(filters)
     url = f"{OPENALEX}?{urllib.parse.urlencode(params)}"
@@ -78,6 +89,7 @@ def search_works(query: str, limit: int = 10, from_year: int | None = None,
             "authors": [a.get("author", {}).get("display_name", "")
                         for a in (w.get("authorships") or [])][:5],
             "cited_by": w.get("cited_by_count") or 0,
+            "type": w.get("type") or "",
             "pdf_url": best.get("pdf_url") or "",
             "landing": best.get("landing_page_url") or "",
             "is_oa": bool(oa.get("is_oa")),
@@ -177,7 +189,8 @@ def translate_titles(titles: list[str]) -> dict[int, str]:
 def harvest(query: str, limit: int = 10, download: bool = False,
             from_year: int | None = None, store=None, log=print,
             start_page: int = 1, max_pages: int = 6,
-            per_page: int = 25, translate: bool = True) -> dict:
+            per_page: int = 25, translate: bool = True,
+            only_journal: bool = True, sort_by_cited: bool = False) -> dict:
     """检索 + 校验 + 可选下载，返回汇总。
 
     同一个检索词的第一页结果永远相同，所以这里会一直往后翻页，
@@ -199,7 +212,8 @@ def harvest(query: str, limit: int = 10, download: bool = False,
     seen: set[str] = set()
     for p in range(max(1, start_page), max(1, start_page) + max(1, max_pages)):
         batch = search_works(query, limit=per_page, from_year=from_year,
-                             page=p, per_page=per_page)
+                             page=p, per_page=per_page,
+                             only_journal=only_journal, sort_by_cited=sort_by_cited)
         stats["pages"] += 1
         if not batch:
             log(f"第 {p} 页没有更多结果，停止翻页")

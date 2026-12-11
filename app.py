@@ -208,10 +208,16 @@ if page == "文献管理":
         lim = c1.slider("条数", 2, 10, 5)
         fy = c2.number_input("起始年份（0 不限）", 0, 2100, 0, step=1)
         dl = c3.checkbox("尝试下载开放获取全文", value=True)
+        c4, c5 = st.columns(2)
+        oj = c4.checkbox("只取正式期刊论文（排除预印本、会议摘要、学位论文）",
+                         value=True)
+        sc = c5.checkbox("按被引次数从高到低取（先要学界认可度高的）", value=False)
         go = st.form_submit_button("检索并校验")
     if go:
         with st.spinner("正在检索与校验……"):
-            res = search.harvest(q, lim, dl, int(fy) or None, store=store, log=lambda *_: None)
+            res = search.harvest(q, lim, dl, int(fy) or None, store=store,
+                                 log=lambda *_: None,
+                                 only_journal=oj, sort_by_cited=sc)
         st.session_state["last_harvest"] = {"query": q, "stats": res["stats"],
                                             "items": res["items"]}
         if hasattr(store, "flush_now"):

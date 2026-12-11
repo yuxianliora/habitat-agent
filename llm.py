@@ -63,8 +63,19 @@ def _rt2(name: str, default: str = "") -> str:
 def _post_json(url: str, payload: dict, headers: dict, timeout: int) -> dict:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        # 服务端会说明到底哪里不对（模型没开通、key 不对、地址写错），原样带出来，
+        # 否则界面上只剩一个 404，人根本不知道改什么。
+        try:
+            body = exc.read().decode("utf-8", "replace")[:500]
+        except Exception:  # noqa: BLE001
+            body = ""
+        raise RuntimeError(f"HTTP {exc.code} {exc.reason}｜地址 {url}｜模型 {payload.get('model')}"
+                           f"｜服务端原话：{body or '（没有返回内容）'}") from exc
+
 
 
 def _extract_json_array(text: str) -> list:

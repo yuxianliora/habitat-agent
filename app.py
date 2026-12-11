@@ -269,6 +269,48 @@ def flush_store() -> None:
         if not ok:
             st.warning(f"云端快照回存失败：{msg}")
 
+
+def zh_text(text: str) -> str:
+    """英文自动中文：返回这句英文的中文，没翻过就先记下，页面末尾统一翻一次。
+    关掉侧栏那个勾就一律返回空字符串，一个字都不花钱。"""
+    t = " ".join((text or "").split())
+    if not t or not st.session_state.get("zh_auto", True):
+        return ""
+    cache = st.session_state.setdefault("zh_done", {})
+    if t in cache:
+        return cache[t]
+    if t in st.session_state.setdefault("zh_fail", set()):
+        return ""
+    todo = st.session_state.setdefault("zh_todo", [])
+    if t not in todo and len(todo) < 60:
+        todo.append(t)
+    return ""
+
+
+def zh_flush() -> None:
+    """页面画完后，把这一页遇到但还没翻的英文一次性翻掉（一次模型调用），然后重画。"""
+    todo = st.session_state.get("zh_todo") or []
+    if not todo or not st.session_state.get("zh_auto", True):
+        st.session_state["zh_todo"] = []
+        return
+    batch = todo[:60]
+    st.session_state["zh_todo"] = []
+    with st.spinner(f"正在把这一页的 {len(batch)} 句英文翻成中文（一次调用，翻过就记住）……"):
+        got, err = search.translate_lines_dbg(batch)
+    if err:
+        for t in batch:
+            st.session_state.setdefault("zh_fail", set()).add(t)
+        st.caption("这几句这次没翻成：" + err)
+        return
+    cache = st.session_state.setdefault("zh_done", {})
+    for i, t in enumerate(batch):
+        if got.get(i):
+            cache[t] = got[i]
+        else:
+            st.session_state.setdefault("zh_fail", set()).add(t)
+    st.session_state["zh_done"] = cache
+    st.rerun()
+
 def level_help() -> None:
     """三档证据到底怎么判出来的，做成一按就展开的说明，页面里到处可以引用。"""
     with st.expander("「很稳 / 含糊 / 废」这三档到底按什么判的？（点开看，判完机器会自动写理由）"):
@@ -299,6 +341,8 @@ def level_help() -> None:
                    "比如“引文无法在原文定位”“主语类型不在本体里”。")
 
 st.sidebar.title("生境修复智能体")
+st.sidebar.checkbox("英文自动翻成中文（整站生效；翻过的记住，一页最多一次调用）",
+                    value=True, key="zh_auto")
 page = st.sidebar.radio("功能", ["文献管理", "图谱审核", "知识图谱", "问图谱", "决策报告", "评测自检"])
 st.sidebar.caption(f"存储后端：{store.backend}　抽取模式：{client.mode}")
 st.sidebar.caption(ontology.describe())
@@ -1139,6 +1183,8 @@ if page == "文献管理":
             else:
                 st.markdown(html, unsafe_allow_html=True)
                 zh_sent = zh_cache.get((c["claim_id"], c.get("quote") or ""), "")
+                if not zh_sent:
+                    zh_sent = zh_text(c.get("quote"))
                 if zh_sent:
                     st.info("依据句中文：" + zh_sent)
 
@@ -1249,6 +1295,9 @@ elif page == "图谱审核":
             lit = store.get_literature(c.get("doc_id", "")) or {}
             st.markdown(f"**来源**：{lit.get('title') or '未知'}　第 {c.get('page')} 页")
             st.markdown(f"**原文**：「{c.get('quote')}」")
+            _qzh = zh_text(c.get("quote"))
+            if _qzh:
+                st.info("中文：" + _qzh)
             if c.get("reject_reason"):
                 st.warning(c["reject_reason"])
             c1, c2 = st.columns(2)
@@ -1385,7 +1434,11 @@ elif page == "知识图谱":
         by_type.setdefault(ent["type"], []).append(ent["name"])
     for etype, names in sorted(by_type.items()):
         label, color = graph_view._style(etype)
-        st.markdown(f"- **{label}**（{len(names)}）：{'、'.join(sorted(names))}")
+        shown = []
+        for n in sorted(names):
+            z = zh_text(n)
+            shown.append(f"{n}（{z}）" if z and z != n else n)
+        st.markdown(f"- **{label}**（{len(names)}）：{'、'.join(shown)}")
 
 
 # ================================================================== 图谱问答
@@ -1442,6 +1495,9 @@ elif page == "问图谱":
                                 st.caption("来源：" + f["doc_title"])
                             if f.get("quote"):
                                 st.markdown(f"> {f['quote']}")
+                                _fzh = zh_text(f["quote"])
+                                if _fzh:
+                                    st.caption("中文：" + _fzh)
                 sub = r.get("sub") or {}
                 if sub.get("nodes"):
                     st.caption("这次回答用到的图谱部分（点节点能看它连到谁）：")
@@ -1639,6 +1695,10 @@ else:
         "- 第二关：它抄的那句话在原文里吗——逐字到原文里搜，搜不到就不算数，再按话说得实不实分级；\n"
         "- 第三关：这个措施能不能上——证据够不够、这块地适不适合、事实对不对，三样都过才写成正式建议；\n"
         "- 最后一层：该不该花钱——就是你上面点的那个「会不会乱花钱」检查。")
+
+# ---------------------------------------------------------------- 收尾：英文自动中文
+# 页面全部画完后再统一翻，这样一页最多花一次调用；翻完重画，这一页的英文就都带中文了。
+zh_flush()
 
 
 

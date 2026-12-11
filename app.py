@@ -163,7 +163,7 @@ stats = store.stats()
 st.sidebar.markdown(
     f"文献 {stats['literature']}（可用 {stats['literature_verified']}）  \n"
     f"证据 {stats['claim']}（强证据 {stats['claim_L1']}）  \n"
-    f"待审 {stats['claim_pending']}　冲突 {stats['claim_conflict']}  \n"
+    f"待确认 {stats['claim_pending']}　说法矛盾 {stats['claim_conflict']}  \n"
     f"实体 {stats['entity']}　关系 {stats['edge']}"
 )
 
@@ -177,7 +177,7 @@ with st.sidebar.expander("哪些操作花钱？（只有调模型才花钱）"):
         "- 生成决策报告：每条候选措施 1 次适宜性判断 + 1 次事实核查\n\n"
         "**不花钱的操作**\n\n"
         "- 检索文献、真伪校验（OpenAlex / Crossref 免费接口）\n"
-        "- 上传文献、采信、驳回、改值、重判冲突、重建关系边\n"
+        "- 上传文献、确认、作废、改值、重判说法矛盾、重建关系边\n"
         "- 下载报告、判据自检用例、抽取质量评测（只比对已有数据）")
     st.caption(f"自应用启动以来：调用 {_usage['calls']} 次，"
                f"输入 {_usage['prompt_tokens']} + 输出 {_usage['completion_tokens']} token。"
@@ -402,52 +402,55 @@ if page == "文献管理":
 
     if st.button("按当前证据重建关系边"):
         n = pipeline.rebuild_edges(store)
-        st.success(f"已按当前被采信的强证据重建 {n} 条关系边")
+        st.success(f"已按当前被确认的强证据重建 {n} 条关系边")
 
 
 # ================================================================== 第二页
 elif page == "图谱审核":
-    st.header("证据审核与冲突裁决")
-    st.caption("采信 = 这条证据被人工认可；驳回 = 永久排除并留痕。"
-               "只有 L1 强证据会物化成关系边，采信一条 L2 证据不会把它抬成结论。")
+    st.header("证据审核与说法矛盾裁决")
+    st.caption("确认 = 这条证据被人工认可；作废 = 永久排除并留痕。"
+               "只有 L1 强证据会物化成关系边，确认一条 L2 证据不会把它抬成结论。")
 
-    with st.expander("冲突太多？先按地点层级重判一次（不会改动原文和证据等级）"):
+    with st.expander("说法矛盾太多？先按地点层级重判一次（不会改动原文和证据等级）"):
         st.caption(
             "老规则把“分布于霸王岭 / 海南热带雨林国家公园 / 白沙”当成三条互相矛盾的结论。"
             "其实霸王岭就在国家公园里、跨白沙和昌江，是同一个地方的三种粒度。"
-            "这个按钮会把历史冲突退回待审，按上下位关系重判：互为上下级的合并成一条边，"
-            "同级的（例如低地雨林与山地雨林）仍然保留为冲突，交给你裁决。")
-        if st.button("按层级重判历史冲突并重建关系边"):
+            "这个按钮会把历史说法矛盾退回待确认，按上下位关系重判：互为上下级的合并成一条边，"
+            "同级的（例如低地雨林与山地雨林）仍然保留为说法矛盾，交给你裁决。")
+        if st.button("按层级重判历史矛盾并重建关系边"):
             r = pipeline.reassess_conflicts(store)
             flush_store()
-            st.success(f"重判完成：退回 {r['released']} 条，仍判冲突 {r['conflict']} 条，"
+            st.success(f"重判完成：退回 {r['released']} 条，仍判定说法矛盾 {r['conflict']} 条，"
                        f"本次入库 {r['committed']} 条，当前关系边 {r['edges']} 条")
             st.rerun()
 
     claims = store.list_claims(status="pending") + store.list_claims(status="conflict")
+    STATUS_TEXT = {"pending": "待确认", "conflict": "说法打架",
+                   "expert_approved": "已确认", "expert_rejected": "已作废"}
     if not claims:
-        st.success("没有待审的证据。")
+        st.success("没有待确认的证据。")
     for c in claims[:80]:
         title = f"{c['s_name']} —{ontology.REL_LABEL.get(c['rel'], c['rel'])}→ {c['o_name']}"
-        with st.expander(f"{title}　置信度 {c['confidence']}　{c['evidence_level']}　{c['review_status']}"):
+        _st = STATUS_TEXT.get(c["review_status"], c["review_status"])
+        with st.expander(f"{title}　置信度 {c['confidence']}　{c['evidence_level']}　{_st}"):
             lit = store.get_literature(c.get("doc_id", "")) or {}
-            st.markdown(f"**来源**：{lit.get('title') or '未知'}　第 {c.get('page')} 段")
+            st.markdown(f"**来源**：{lit.get('title') or '未知'}　第 {c.get('page')} 页")
             st.markdown(f"**原文**：「{c.get('quote')}」")
             if c.get("reject_reason"):
                 st.warning(c["reject_reason"])
             c1, c2 = st.columns(2)
-            if c1.button("采信", key=f"ok_{c['claim_id']}"):
+            if c1.button("确认", key=f"ok_{c['claim_id']}"):
                 store.set_claim_status(c["claim_id"], "expert_approved")
                 store.add_expert_edit({"claim_id": c["claim_id"], "action": "approve",
                                        "reviewer": "课题组成员", "reason": "人工复核通过"})
                 pipeline.rebuild_edges(store)
                 flush_store()
                 st.rerun()
-            if c2.button("驳回", key=f"no_{c['claim_id']}"):
-                store.set_claim_status(c["claim_id"], "expert_rejected", "专家驳回")
+            if c2.button("作废", key=f"no_{c['claim_id']}"):
+                store.set_claim_status(c["claim_id"], "expert_rejected", "专家作废")
                 store.add_expert_edit({"claim_id": c["claim_id"], "action": "reject",
                                        "reviewer": "课题组成员", "old_value": c["o_name"],
-                                       "reason": "专家驳回"})
+                                       "reason": "专家作废"})
                 flush_store()
                 st.rerun()
 
@@ -470,11 +473,11 @@ elif page == "图谱审核":
                         st.error(str(exc))
 
     st.divider()
-    st.subheader("冲突裁决：数值区间先做一次机器判断")
+    st.subheader("说法矛盾裁决：数值区间先做一次机器判断")
     conflicts = store.list_claims(status="conflict")
     notes = expert.conflict_notes(conflicts)
     if not notes:
-        st.caption("当前没有单值关系冲突。")
+        st.caption("当前没有单值关系的说法矛盾。")
     for n in notes:
         st.markdown(f"**{n['subject']} —{n['rel_label']}→** 共有 {len(n['claims'])} 条取值")
         for p in n["pairs"]:
@@ -486,7 +489,7 @@ elif page == "图谱审核":
     st.subheader("知识层关系边")
     edges = store.list_edges()
     if not edges:
-        st.info("还没有被采信的关系。跑完流水线后这里会显示。")
+        st.info("还没有被确认的关系。跑完流水线后这里会显示。")
     for e in edges[:100]:
         st.markdown(f"- {e['s_name']} —{ontology.REL_LABEL.get(e['rel'], e['rel'])}→ {e['o_name']}"
                     f"　置信度 {round(float(e['confidence']), 2)}　证据 {len(e.get('claim_ids', []))} 条")
@@ -504,8 +507,8 @@ elif page == "图谱审核":
 # ================================================================== 图谱可视化
 elif page == "知识图谱":
     st.header("知识图谱（全量）")
-    st.caption("这张图就是智能体的知识储备量：每跑一篇文献、每采信一条证据，这里就多一个点、多一条线。"
-               "实线＝硬证据，虚线＝证据偏弱（有 L2 或置信度低），灰虚线＝已抽出但还没采信。")
+    st.caption("这张图就是智能体的知识储备量：每跑一篇文献、每确认一条证据，这里就多一个点、多一条线。"
+               "实线＝硬证据，虚线＝证据偏弱（有 L2 或置信度低），灰虚线＝已抽出但还没确认。")
 
     lit_stats = store.stats()
     payload = graph_view.build_payload(store)
@@ -514,10 +517,10 @@ elif page == "知识图谱":
     c1.metric("入库文献", lit_stats["literature"])
     c2.metric("抽出证据", lit_stats["claim"])
     c3.metric("实体", lit_stats["entity"])
-    c4.metric("已采信关系", lit_stats["edge"])
-    c5.metric("待审关系", s.get("pending", 0))
-    st.caption(f"图上画了 {s['nodes']} 个节点、{s['edges']} 条线（待审证据的端点也算进来，"
-               f"所以比侧栏的库内实体数多一点）。数字只会往上长：文献进来 → 抽证据 → 证据被采信 → 边进图。"
+    c4.metric("已确认关系", lit_stats["edge"])
+    c5.metric("待确认关系", s.get("pending", 0))
+    st.caption(f"图上画了 {s['nodes']} 个节点、{s['edges']} 条线（待确认证据的端点也算进来，"
+               f"所以比侧栏的库内实体数多一点）。数字只会往上长：文献进来 → 抽证据 → 证据被确认 → 边进图。"
                "想看它变大的过程，去「文献管理」多喂两篇，再回来刷新。")
 
     with st.expander("这些知识是谁贡献的？每篇文献往图里加了什么"):
@@ -538,13 +541,13 @@ elif page == "知识图谱":
             lit = store.get_literature(doc_id) or {}
             title = (lit.get("title") or doc_id)[:52]
             bar = "█" * min(24, max(1, len(r["edges"])))
-            st.markdown(f"- **{title}**　证据 {r['claims']} 条（强证据 {r['L1']}，已采信 {r['ok']}）"
+            st.markdown(f"- **{title}**　证据 {r['claims']} 条（强证据 {r['L1']}，已确认 {r['ok']}）"
                         f"　贡献关系 **{len(r['edges'])}** 条　{bar}")
-        st.caption("贡献关系 = 这篇文献的采信证据在图上新增/加强了几条边。同一个结论被两篇文献支持时只算一条边，"
+        st.caption("贡献关系 = 这篇文献的确认证据在图上新增/加强了几条边。同一个结论被两篇文献支持时只算一条边，"
                    "所以两篇加起来可能比总数多。")
 
     if not payload["nodes"]:
-        st.info("还没有入库的关系。先去「文献管理」跑流水线，或在「图谱审核」里采信证据。")
+        st.info("还没有入库的关系。先去「文献管理」跑流水线，或在「图谱审核」里确认证据。")
     else:
         st.caption("拖空白处平移，滚轮缩放，点节点看它连着谁、依据哪句话；左上搜索框输入名字回车会自动跳过去。")
         st_html(graph_view.render_html(payload, height=780), height=800, scrolling=False)
@@ -618,7 +621,7 @@ elif page == "问图谱":
                 if r.get("facts"):
                     with st.expander(f"看依据（{len(r['facts'])} 条关系，带原文）"):
                         for f in r["facts"]:
-                            tag = "　`待审未采信`" if f["status"] == "pending" else ""
+                            tag = "　`待确认未确认`" if f["status"] == "pending" else ""
                             st.markdown(f"**[{f['no']}] {f['s']} —{f['rel_label']}→ {f['o']}**"
                                         f"　置信度 {f['conf']}　{f['level']}{tag}")
                             if f.get("doc_title"):

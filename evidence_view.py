@@ -14,10 +14,10 @@ import streamlit as st
 import ontology
 
 STATUS_ZH = {
-    "expert_approved": ("已采信", "✅"),
-    "pending": ("待审", "⏳"),
-    "conflict": ("有冲突", "⚠️"),
-    "rejected": ("已驳回", "❌"),
+    "expert_approved": ("已确认", "✅"),
+    "pending": ("待确认", "⏳"),
+    "conflict": ("说法打架", "⚠️"),
+    "expert_rejected": ("已作废", "❌"),
 }
 
 

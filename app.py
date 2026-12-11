@@ -261,17 +261,30 @@ def bootstrap():
 
 store = bootstrap()
 
+# 大模型预设：访客选一家，接口地址和模型名自动填好，也允许自己改
+MODEL_PRESETS = {
+    "豆包方舟（火山引擎）": ("https://ark.cn-beijing.volces.com/api/v3", "doubao-seed-1-6-250615"),
+    "DeepSeek": ("https://api.deepseek.com", "deepseek-chat"),
+    "OpenAI": ("https://api.openai.com/v1", "gpt-4o-mini"),
+    "自定义（自己填地址和模型名）": ("", ""),
+}
+
 # ---------------- 访客自己的 key：本站不代付模型费用，谁要用谁填
 st.session_state.setdefault("my_base", "https://api.deepseek.com")
 st.session_state.setdefault("my_model", "deepseek-chat")
-with st.sidebar.expander("① 填你自己的 API Key（必填，否则不能用）", expanded=True):
-    st.caption("这个网站不提供免费模型额度。抽文献、翻译、问图谱都要用你自己的 key，"
+with st.sidebar.expander("① 填你自己的大模型 Key（必填，否则不能用）", expanded=True):
+    st.caption("这个网站不提供免费模型额度。抽文献、翻译、问图谱，都用你自己选的模型、"
                "花你自己的钱（几分钱级别）。**只存在你这次浏览会话里**，"
                "刷新就没了，不写进代码，别人看不到。")
+    _mp = st.selectbox("用哪家模型", list(MODEL_PRESETS), index=1, key="my_preset")
+    if _mp != st.session_state.get("my_preset_applied") and MODEL_PRESETS[_mp][0]:
+        st.session_state["my_base"] = MODEL_PRESETS[_mp][0]
+        st.session_state["my_model"] = MODEL_PRESETS[_mp][1]
+        st.session_state["my_preset_applied"] = _mp
     st.text_input("API Key", type="password", key="my_key")
-    st.text_input("接口地址", key="my_base",
-                  help="DeepSeek 是 https://api.deepseek.com；豆包方舟、OpenAI 兼容都行。")
-    st.text_input("模型名", key="my_model", help="DeepSeek 填 deepseek-chat；豆包填接入点 ID。")
+    st.text_input("接口地址", key="my_base")
+    st.text_input("模型名", key="my_model",
+                  help="豆包方舟要填你的接入点 ID（ep-开头）或模型 ID；DeepSeek 填 deepseek-chat。")
     kc1, kc2 = st.columns(2)
     if kc1.button("用这个 key", use_container_width=True, type="primary"):
         llm_mod.set_runtime(st.session_state.get("my_key", ""),
@@ -289,15 +302,21 @@ if st.session_state.get("my_key"):
                         st.session_state.get("my_model", ""))
 
 # ---------------- 第二个模型：可选，只用来交叉验证“你到底抽得准不准”
-st.session_state.setdefault("cr_base", "https://api.openai.com/v1")
-st.session_state.setdefault("cr_model", "gpt-4o-mini")
+st.session_state.setdefault("cr_base", "https://ark.cn-beijing.volces.com/api/v3")
+st.session_state.setdefault("cr_model", "doubao-seed-1-6-250615")
 with st.sidebar.expander("② 第二个模型（可选，用来交叉验证）", expanded=False):
     st.caption("换一个模型独立把原文再抽一遍，两个都抽到的才叫稳。"
-               "不填也能用全站，只是交叉验证按钮会灰着。别填和主模型同一个，那样等于自己跟自己比。")
+               "**这个功能强弱取决于第二个模型本身**：换个更强的模型，分歧指出的地方更有参考价值；"
+               "换同一个模型等于自己跟自己比，说明力很弱。不填也能用全站，只是交叉验证按钮会灰着。")
+    _cp = st.selectbox("用哪家模型", list(MODEL_PRESETS), index=0, key="cr_preset")
+    if _cp != st.session_state.get("cr_preset_applied") and MODEL_PRESETS[_cp][0]:
+        st.session_state["cr_base"] = MODEL_PRESETS[_cp][0]
+        st.session_state["cr_model"] = MODEL_PRESETS[_cp][1]
+        st.session_state["cr_preset_applied"] = _cp
     st.text_input("第二个模型的 Key", type="password", key="cr_key")
-    st.text_input("接口地址", key="cr_base",
-                  help="OpenAI: https://api.openai.com/v1；豆包方舟、DeepSeek 也兼容。")
-    st.text_input("模型名", key="cr_model")
+    st.text_input("接口地址", key="cr_base")
+    st.text_input("模型名", key="cr_model",
+                  help="豆包方舟填接入点 ID（ep-开头）；OpenAI 填 gpt-4o-mini 这类模型名。")
     if st.button("用这个第二个模型", use_container_width=True):
         llm_mod.set_cross(st.session_state.get("cr_key", ""),
                           st.session_state.get("cr_base", ""),
@@ -1877,6 +1896,32 @@ else:
                        for s, rel, o in _r["only_second"][:20]])
             if _tab:
                 st.dataframe(_tab, use_container_width=True, hide_index=True)
+                st.markdown("**人工裁定分歧**：点一下就把这条写进标准答案，"
+                            "以后评测按你的裁定算，不再问模型。")
+                _items = ([("只有主模型抽到", s, rel, o) for s, rel, o in _r["only_main"][:10]]
+                          + [("只有第二个模型抽到", s, rel, o)
+                             for s, rel, o in _r["only_second"][:10]])
+                for _i, (_side, _s, _rel, _o) in enumerate(_items):
+                    _lb = (f"{_i + 1}. {_s} —{ontology.REL_LABEL.get(_rel, _rel)}→ {_o}"
+                           f"｜{_side}")
+                    with st.expander(_lb):
+                        st.caption("翻原文看一遍再定。判“对”＝以后抽到这条算对；"
+                                   "判“错”＝以后抽到这条算多抽。")
+                        _bx, _by = st.columns(2)
+                        if _bx.button("我看过原文了：这条对", key=f"cxok_{_i}",
+                                      use_container_width=True):
+                            store.add_gold({"doc_id": _pk, "s_name": _s, "rel": _rel,
+                                            "o_name": _o, "gold": 1,
+                                            "note": "交叉验证分歧，人工裁定：对"})
+                            flush_store()
+                            st.success("已存进标准答案。")
+                        if _by.button("我看过原文了：这条错", key=f"cxno_{_i}",
+                                      use_container_width=True):
+                            store.add_gold({"doc_id": _pk, "s_name": _s, "rel": _rel,
+                                            "o_name": _o, "gold": 0,
+                                            "note": "交叉验证分歧，人工裁定：错"})
+                            flush_store()
+                            st.success("已存成错例。")
             else:
                 st.success("两边完全一致，没有分歧条目。")
             if _r["gold_neg"]:

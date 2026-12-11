@@ -200,27 +200,35 @@ if page == "文献管理":
             st.rerun()
 
     st.subheader("一、检索文献")
-    st.markdown("**这个功能能搜到哪些地方（先看这四行，就这么多）**")
+    st.markdown("**这个功能能搜到哪些地方（先看这五行，就这么多）**")
     st.markdown(
-        "- **英文期刊** → 搜 OpenAlex（学术目录，三亿条；微软学术关停后由非营利机构接手的那个）。"
-        "给你题录 + 期刊名 + 出版社 + 能点的链接；标了开放获取的，系统直接下全文。\n"
-        "- **中文免费期刊** → 搜 DOAJ（doaj.org，只收完全免费的期刊，里面有《野生动物学报》这类）。"
-        "点开就能下 PDF，不用任何权限。\n"
-        "- **中文付费库** → 知网、万方、维普、百度学术。**系统进不去它们的数据库**（没有开放接口），"
-        "只能把搜索页替你拼好，下面四个按钮就是入口，你在学校权限下挑和下载。\n"
-        "- **你手里的 PDF** → 拖到下面「二、上传我自己的 PDF」，一次全入库，再跑一次流水线就变成证据。")
+        "- **英文期刊（已接通 4 个）** → OpenAlex（学术目录，约三亿条，微软学术关停后接手的那个）、"
+        "Europe PMC（欧洲生命科学库，长臂猿这类论文多）、Semantic Scholar（艾伦研究所，带一句机器摘要）、"
+        "Crossref（只管核对论文编号真不真）。\n"
+        "- **免费全文检测（已接通）** → Unpaywall。拿编号去问“这篇有没有合法的免费版”，"
+        "有就直接给你下载链接，标🟢。\n"
+        "- **中文免费期刊（已接通）** → DOAJ（doaj.org，只收完全免费的刊，含《野生动物学报》），"
+        "点开就能下 PDF。\n"
+        "- **中文付费库与两大索引（只有入口，没有接口）** → 知网、万方、维普、百度学术、"
+        "Web of Science、Scopus。系统进不去，只能把搜索页替你拼好，按钮在下面，要学校账号或校园网。\n"
+        "- **你手里的 PDF** → 拖到「二、上传我自己的 PDF」，一次全入库，再跑流水线变证据。")
 
     q = st.text_input("检索主题（中文、英文都能填）",
                       value="Hainan gibbon habitat restoration", key="search_q")
     import urllib.parse as _up
     kw = _up.quote((q or "").strip())
-    st.caption("中文付费库入口——改上面的关键词，这四个按钮会跟着变；点进去就是搜索结果列表")
+    st.caption("需要学校权限的入口——改上面的关键词，按钮会跟着变（WoS 和 Scopus 只能进首页后自己再粘关键词）")
     b1, b2, b3, b4 = st.columns(4)
     b1.link_button("百度学术", f"https://xueshu.baidu.com/s?wd={kw}", use_container_width=True)
     b2.link_button("中国知网", f"https://kns.cnki.net/kns8s/defaultresult/index?kw={kw}",
                    use_container_width=True)
     b3.link_button("万方", f"https://s.wanfangdata.com.cn/paper?q={kw}", use_container_width=True)
     b4.link_button("维普", f"https://qikan.cqvip.com/Qikan/Search/Index?key={kw}",
+                   use_container_width=True)
+    b5, b6, _, _ = st.columns(4)
+    b5.link_button("Web of Science", "https://www.webofscience.com/wos/woscc/basic-search",
+                   use_container_width=True)
+    b6.link_button("Scopus", "https://www.scopus.com/search/form.uri?display=basic",
                    use_container_width=True)
 
     with st.form("auto_search"):
@@ -236,44 +244,99 @@ if page == "文献管理":
         go = st.form_submit_button("开始", type="primary")
 
     if go and mode.startswith("给我链接"):
-        items = search.search_works(q, limit=lim, from_year=int(fy) or None,
-                                    only_journal=oj, sort_by_cited=sc,
-                                    per_page=max(lim, 10))
+        with st.spinner("正在问三个英文库（OpenAlex / Europe PMC / Semantic Scholar）……"):
+            oa = search.search_works(q, limit=lim, from_year=int(fy) or None,
+                                     only_journal=oj, sort_by_cited=sc,
+                                     per_page=max(lim, 10))
+            for it in oa:
+                it.setdefault("source", "OpenAlex")
+            try:
+                ep = search.search_europepmc(q, limit=lim)
+            except Exception:  # noqa: BLE001
+                ep = []
+            try:
+                s2 = search.search_semantic(q, limit=lim)
+            except Exception:  # noqa: BLE001
+                s2 = []
+
+        merged: list[dict] = []
+        seen: set[str] = set()
+        for it in oa + ep + s2:
+            key = ((it.get("doi") or "").lower().strip()
+                   or (it.get("title") or "").lower().strip()[:80])
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            merged.append(it)
+        merged = merged[:max(lim, 10)]
+
+        # 对没有免费版本的那几条，去 Unpaywall 问一句「到底有没有合法免费版」
+        checked = 0
+        for it in merged:
+            if it.get("is_oa") or checked >= 8:
+                continue
+            doi = (it.get("doi") or "").strip()
+            if not doi:
+                continue
+            checked += 1
+            try:
+                u = search.unpaywall(doi)
+            except Exception:  # noqa: BLE001
+                u = {}
+            if u.get("is_oa"):
+                it["is_oa"] = True
+                it["pdf_url"] = u.get("pdf") or ""
+                it["oa_host"] = u.get("host") or ""
+                it["source"] = (it.get("source") or "") + " + Unpaywall"
+
         zh_map = {}
-        if items and zh_t:
+        if merged and zh_t:
             with st.spinner("正在把题目翻成中文……"):
                 try:
-                    zh_map = search.translate_titles([it["title"] for it in items])
+                    zh_map = search.translate_titles([it["title"] for it in merged])
                 except Exception:  # noqa: BLE001
                     zh_map = {}
-        if not items:
+
+        counts = {}
+        for it in merged:
+            counts[it.get("source", "?")] = counts.get(it.get("source", "?"), 0) + 1
+        src_line = "、".join(f"{k} {v} 条" for k, v in counts.items())
+        if not merged:
             st.info("这个主题一条都没搜到。换个词，或把起始年份调早。")
         else:
-            st.markdown(f"**英文期刊 {len(items)} 篇**（来源：OpenAlex 学术库，点题目跳到出版社页面）")
-            st.caption("看颜色就知道能不能下：🟢 免费全文，点开就能下　"
-                       "🟡 有正文但出版社要钱，得用学校账号或校园网　"
-                       "🔴 只有题录，没正文，只能换路子找")
-            for i, it in enumerate(items):
+            st.markdown(f"**英文期刊 {len(merged)} 篇**（{src_line}）")
+            st.caption("🟢 免费全文，点开就能下　🟡 有正文但出版社要钱，需学校账号或校园网　"
+                       "🔴 只有题录，没正文")
+            for i, it in enumerate(merged):
                 doi = (it.get("doi") or "").strip()
                 en = (it.get("title") or "").strip()
                 zh = (zh_map.get(i) or "").strip()
                 head = zh or en[:95]
                 if doi:
                     st.markdown(f"{i+1}. [{head}](https://doi.org/{doi})")
+                elif it.get("url"):
+                    st.markdown(f"{i+1}. [{head}]({it['url']})")
                 else:
                     st.markdown(f"{i+1}. {head}")
                 if zh:
                     st.caption(f"　英文原标题：{en[:120]}")
-                where = "　".join(x for x in [it.get("journal"), it.get("publisher")] if x)
-                st.caption(f"　{it.get('year') or '年份未知'} 年　{where or '期刊未知'}　"
-                           f"被引 {it.get('cited_by') or 0} 次　编号 {doi or '无'}")
+                bits = [f"{it.get('year') or '年份未知'} 年"]
+                if it.get("journal"):
+                    bits.append(str(it["journal"]))
+                if it.get("publisher") and it["publisher"] not in ("Europe PMC", "Semantic Scholar"):
+                    bits.append(str(it["publisher"]))
+                bits.append(f"来源 {it.get('source') or 'OpenAlex'}")
+                if it.get("cited_by"):
+                    bits.append(f"被引 {it['cited_by']} 次")
+                bits.append(f"编号 {doi or '无'}")
+                st.caption("　" + "　·　".join(bits))
                 if it.get("is_oa") and it.get("pdf_url"):
-                    st.caption("　🟢 免费全文：点题目进去就能下 PDF，不用权限")
+                    st.caption("　🟢 免费全文：点这里的直链就能下 "
+                               f"[下载 PDF]({it['pdf_url']})")
                 elif it.get("is_oa"):
-                    st.caption("　🟢 开放获取：点题目进出版社页面，页面上有 PDF 下载按钮")
+                    st.caption("　🟢 开放获取：点题目进页面，里面有 PDF 下载按钮")
                 elif doi:
-                    st.caption("　🟡 有正文，但出版社要钱：点题目进出版社，"
-                               "用学校账号或校园网下；下不到就点下面的中文库入口换个路子找")
+                    st.caption("　🟡 有正文，但出版社要钱：点题目进出版社，用学校账号或校园网下")
                 else:
                     st.caption("　🔴 只有题录（题目、年份、期刊），没有正文")
 

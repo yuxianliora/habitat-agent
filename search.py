@@ -102,6 +102,95 @@ def search_works(query: str, limit: int = 10, from_year: int | None = None,
     return out
 
 
+def search_europepmc(query: str, limit: int = 10) -> list[dict]:
+    """Europe PMC：欧洲生物信息研究所的生命科学文献库，动物学、生态学、保护生物学都收。
+
+    和 OpenAlex 互补：长臂猿、灵长类这类论文在这里的覆盖更全。
+    接口挂了就返回空清单，不影响别的来源。
+    """
+    url = ("https://www.ebi.ac.uk/europepmc/webservices/rest/search?"
+           + urllib.parse.urlencode({"query": query, "format": "json",
+                                     "pageSize": max(1, min(limit, 25)),
+                                     "resultType": "lite"}))
+    data = _get(url)
+    out: list[dict] = []
+    for x in ((data or {}).get("resultList") or {}).get("result", []):
+        doi = (x.get("doi") or "").strip()
+        title = (x.get("title") or "").strip()
+        if not title:
+            continue
+        out.append({
+            "title": title,
+            "doi": doi,
+            "year": int(x["pubYear"]) if str(x.get("pubYear") or "").isdigit() else 0,
+            "journal": x.get("journalTitle") or "",
+            "publisher": "Europe PMC",
+            "cited_by": 0,
+            "is_oa": (x.get("isOpenAccess") or "").upper() == "Y",
+            "pdf_url": "",
+            "source": "Europe PMC",
+            "url": ("https://doi.org/" + doi) if doi else
+                   ("https://europepmc.org/article/" + (x.get("source") or "MED")
+                    + "/" + (x.get("id") or "")),
+        })
+    return out
+
+
+def search_semantic(query: str, limit: int = 10) -> list[dict]:
+    """Semantic Scholar：艾伦人工智能研究所的学术搜索，带一句机器摘要。
+
+    免费但不带钥匙时限制很严，被限流就返回空清单，不影响别的来源。
+    """
+    url = ("https://api.semanticscholar.org/graph/v1/paper/search?"
+           + urllib.parse.urlencode({"query": query,
+                                     "limit": max(1, min(limit, 20)),
+                                     "fields": "title,year,venue,citationCount,"
+                                               "externalIds,openAccessPdf"}))
+    data = _get(url)
+    out: list[dict] = []
+    for x in (data or {}).get("papers", []):
+        ids = x.get("externalIds") or {}
+        doi = (ids.get("DOI") or "").strip()
+        pdf = ((x.get("openAccessPdf") or {}) or {}).get("url") or ""
+        out.append({
+            "title": (x.get("title") or "").strip(),
+            "doi": doi,
+            "year": x.get("year") or 0,
+            "journal": x.get("venue") or "",
+            "publisher": "Semantic Scholar",
+            "cited_by": x.get("citationCount") or 0,
+            "is_oa": bool(pdf),
+            "pdf_url": pdf,
+            "source": "Semantic Scholar",
+            "url": ("https://doi.org/" + doi) if doi
+                   else f"https://www.semanticscholar.org/paper/{x.get('paperId') or ''}",
+        })
+    return out
+
+
+def unpaywall(doi: str, email: str = "openaccess@hainanu.edu.cn") -> dict:
+    """Unpaywall：拿论文编号问一句「这篇有没有合法的免费版本」。
+
+    返回 {"is_oa": bool, "pdf": 直链, "landing": 落地页, "host": 托管方}。
+    查不到或接口不通就返回空字典，不抛异常。
+    """
+    doi = (doi or "").strip()
+    if not doi:
+        return {}
+    url = f"https://api.unpaywall.org/v2/{urllib.parse.quote(doi)}?email={email}"
+    data = _get(url)
+    if not data:
+        return {}
+    best = data.get("best_oa_location") or {}
+    return {
+        "is_oa": bool(data.get("is_oa")),
+        "pdf": best.get("url_for_pdf") or "",
+        "landing": best.get("url_for_landing_page") or best.get("url") or "",
+        "host": best.get("host_type") or "",
+        "version": best.get("version") or "",
+    }
+
+
 def search_doaj(query: str, limit: int = 10) -> list[dict]:
     """到 DOAJ（开放获取期刊目录）里再搜一遍，专补中文期刊。
 

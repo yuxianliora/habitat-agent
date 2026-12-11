@@ -200,11 +200,30 @@ if page == "文献管理":
             st.rerun()
 
     st.subheader("一、检索文献")
-    st.caption("一个输入框、一个按钮。选「给我链接」就只出清单，你自己下 PDF；"
-               "选「直接入库」就让系统能下的自动下、能验的自动验。")
+    st.markdown("**这个功能能搜到哪些地方（先看这四行，就这么多）**")
+    st.markdown(
+        "- **英文期刊** → 搜 OpenAlex（学术目录，三亿条；微软学术关停后由非营利机构接手的那个）。"
+        "给你题录 + 期刊名 + 出版社 + 能点的链接；标了开放获取的，系统直接下全文。\n"
+        "- **中文免费期刊** → 搜 DOAJ（doaj.org，只收完全免费的期刊，里面有《野生动物学报》这类）。"
+        "点开就能下 PDF，不用任何权限。\n"
+        "- **中文付费库** → 知网、万方、维普、百度学术。**系统进不去它们的数据库**（没有开放接口），"
+        "只能把搜索页替你拼好，下面四个按钮就是入口，你在学校权限下挑和下载。\n"
+        "- **你手里的 PDF** → 拖到下面「二、上传我自己的 PDF」，一次全入库，再跑一次流水线就变成证据。")
+
+    q = st.text_input("检索主题（中文、英文都能填）",
+                      value="Hainan gibbon habitat restoration", key="search_q")
+    import urllib.parse as _up
+    kw = _up.quote((q or "").strip())
+    st.caption("中文付费库入口——改上面的关键词，这四个按钮会跟着变；点进去就是搜索结果列表")
+    b1, b2, b3, b4 = st.columns(4)
+    b1.link_button("百度学术", f"https://xueshu.baidu.com/s?wd={kw}", use_container_width=True)
+    b2.link_button("中国知网", f"https://kns.cnki.net/kns8s/defaultresult/index?kw={kw}",
+                   use_container_width=True)
+    b3.link_button("万方", f"https://s.wanfangdata.com.cn/paper?q={kw}", use_container_width=True)
+    b4.link_button("维普", f"https://qikan.cqvip.com/Qikan/Search/Index?key={kw}",
+                   use_container_width=True)
 
     with st.form("auto_search"):
-        q = st.text_input("检索主题（中文、英文都能填）", value="Hainan gibbon habitat restoration")
         mode = st.radio("我要", ["给我链接清单（我自己下 PDF）", "直接入库（系统能下的自动下）"],
                         horizontal=True)
         lim = st.slider("要几条", 2, 10, 5)
@@ -269,17 +288,7 @@ if page == "文献管理":
                 st.caption(f"　{it.get('year') or '年份未知'} 年　{it.get('journal') or '期刊未知'}"
                            f"　编号 {it.get('doi') or '无'}")
         else:
-            st.caption("这个主题在 DOAJ 里没有中文免费文章。")
-
-        import urllib.parse as _up
-        kw = _up.quote(q.strip())
-        st.markdown("**中文库入口（知网、万方、维普没有开放接口，只能你点进去用学校权限下）**")
-        st.caption("我负责把搜索词填好、把页面打开，你负责挑和下载；下完拖到下面「二」批量入库。")
-        b1, b2, b3, b4 = st.columns(4)
-        b1.link_button("百度学术", f"https://xueshu.baidu.com/s?wd={kw}")
-        b2.link_button("中国知网", f"https://kns.cnki.net/kns8s/defaultresult/index?kw={kw}")
-        b3.link_button("万方", f"https://s.wanfangdata.com.cn/paper?q={kw}")
-        b4.link_button("维普", f"https://qikan.cqvip.com/Qikan/Search/Index?key={kw}")
+            st.caption("这个主题在 DOAJ 里没有中文免费文章，中文的只能走上面那四个入口自己找。")
     elif go:
         with st.spinner("正在检索与校验……"):
             res = search.harvest(q, lim, dl, int(fy) or None, store=store,

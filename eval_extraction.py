@@ -35,6 +35,8 @@ def load_gold_store(store) -> dict[str, dict]:
     网页标注比 CSV 优先：谁的库谁说了算；库里一条都没有才退回 CSV。"""
     rows: dict[str, dict] = {}
     lit = {d["doc_id"]: d for d in store.list_literature()}
+    if not hasattr(store, "list_gold"):
+        return rows
     for g in store.list_gold():
         doi = ((lit.get(g.get("doc_id")) or {}).get("doi") or "").strip()
         if not doi:

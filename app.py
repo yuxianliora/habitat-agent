@@ -284,7 +284,7 @@ if st.session_state.get("db_error"):
 stats = store.stats()
 st.sidebar.markdown(
     f"文献 {stats['literature']}（可用 {stats['literature_verified']}）  \n"
-    f"证据 {stats['claim']}（强证据 {stats['claim_L1']}）  \n"
+    f"证据 {stats['claim']}（其中很稳 {stats['claim_L1']}）  \n"
     f"待确认 {stats['claim_pending']}　说法矛盾 {stats['claim_conflict']}  \n"
     f"实体 {stats['entity']}　关系 {stats['edge']}"
 )
@@ -914,8 +914,8 @@ if page == "文献管理":
 
         def _lv(c: dict) -> str:
             lv = c.get("evidence_level") or "-"
-            return {"L1": "很靠得住", "L2": "说得含糊",
-                    "reject": "用不了"}.get(lv, lv)
+            return {"L1": "很稳", "L2": "含糊",
+                    "reject": "废"}.get(lv, lv)
 
         def _q(c: dict, n: int = 80) -> str:
             en = (c.get("quote") or "").replace("\n", " ")
@@ -949,7 +949,7 @@ if page == "文献管理":
             if why:
                 return why
             if lv == "L2":
-                return "待确认：原话能找到，但话说得含糊，机器不敢替你定"
+                return "待确认：原话能找到，但说得含糊，机器不敢替你定"
             return "待确认：机器抽出来的，还没人看过"
 
         cnt = {}
@@ -958,9 +958,9 @@ if page == "文献管理":
                 cnt.get(ST_ZH.get(c["review_status"], c["review_status"]), 0) + 1
         st.caption("这篇一共 " + str(len(cl)) + " 条证据：" +
                    "、".join(f"{k} {v} 条" for k, v in cnt.items()))
-        st.caption("「靠不靠得住」怎么分：**很靠得住**＝书上原话一字不差能对上，而且明说了这个关系；"
-                   "**说得含糊**＝原话能对上，但话说得绕、得人来判断；"
-                   "**用不了**＝原话在书上找不到，或者主语宾语乱，直接扔。")
+        st.caption("「靠不靠得住」就三档：**很稳**＝原话一字不差、关系明说；"
+                   "**含糊**＝原话在，但说得绕，要人判断；"
+                   "**废**＝原话搜不到或主宾乱，直接删。")
         st.dataframe(
             [{"序号": i, "状态": ST_ZH.get(c["review_status"], c["review_status"]),
               "靠不靠得住": _lv(c),
@@ -1190,8 +1190,8 @@ if page == "文献管理":
 elif page == "图谱审核":
     st.header("证据审核与说法矛盾裁决")
     st.caption("确认 = 这条我认；作废 = 这条是假的，永久丢掉并留记录。"
-               "只有「很靠得住」的证据会自动画进图谱；"
-               "「说得含糊」的，就算你点了确认，也不会被当成定论。")
+               "只有「很稳」的证据会自动画进图谱；"
+               "「含糊」的，就算你点了确认，也不会被当成定论。")
 
     with st.expander("说法矛盾太多？先按地点层级重判一次（不会改动原文和证据等级）"):
         st.caption(
@@ -1291,7 +1291,7 @@ elif page == "图谱审核":
 elif page == "知识图谱":
     st.header("知识图谱（全量）")
     st.caption("这张图就是智能体的知识储备量：每跑一篇文献、每确认一条证据，这里就多一个点、多一条线。"
-               "实线＝硬证据，虚线＝证据偏弱（有 L2 或置信度低），灰虚线＝已抽出但还没确认。")
+               "实线＝很稳的证据，虚线＝含糊的，灰虚线＝抽出来还没确认的。")
 
     lit_stats = store.stats()
     payload = graph_view.build_payload(store)
@@ -1324,7 +1324,7 @@ elif page == "知识图谱":
             lit = store.get_literature(doc_id) or {}
             title = (lit.get("title") or doc_id)[:52]
             bar = "█" * min(24, max(1, len(r["edges"])))
-            st.markdown(f"- **{title}**　证据 {r['claims']} 条（强证据 {r['L1']}，已确认 {r['ok']}）"
+            st.markdown(f"- **{title}**　证据 {r['claims']} 条（很稳 {r['L1']}，已确认 {r['ok']}）"
                         f"　贡献关系 **{len(r['edges'])}** 条　{bar}")
         st.caption("贡献关系 = 这篇文献的确认证据在图上新增/加强了几条边。同一个结论被两篇文献支持时只算一条边，"
                    "所以两篇加起来可能比总数多。")

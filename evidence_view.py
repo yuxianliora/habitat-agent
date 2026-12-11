@@ -35,7 +35,7 @@ def _where(claim: dict, chunk: dict) -> str:
     if claim.get("section"):
         bits.append(f"小节：{claim['section']}")
     if claim.get("char_start") is not None and claim.get("char_end") is not None:
-        bits.append(f"第 {claim['char_start']}–{claim['char_end']} 字")
+        bits.append(f"本段第 {claim['char_start']}–{claim['char_end']} 字")
     return "　·　".join(bits) if bits else "位置没记下来（老数据）"
 
 
@@ -112,6 +112,9 @@ def render(store) -> None:
                 elif title:
                     b2.caption("这篇没有论文编号，按题目去百度学术搜。")
                 if chunk.get("text"):
-                    with b2.expander("看这句话前后的原文"):
-                        st.text(chunk["text"][:1200])
+                    with b2.expander("看这句话在原文里的位置（原句用【】框出来）"):
+                        body = chunk["text"]
+                        if quote and quote in body:
+                            body = body.replace(quote, "【" + quote + "】", 1)
+                        st.markdown(body[:1600])
                 st.divider()

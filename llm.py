@@ -196,6 +196,7 @@ def _relation_desc() -> str:
 class LLM:
     def __init__(self, mode: str | None = None):
         self.mode = (mode or config.LLM_MODE).lower()
+        self.last_raw = ""       # 上一次模型原始返回，抽空时用来查“为什么一条都没抽到”
 
     def extract_triples(self, text: str, context: str = "") -> list[dict]:
         if self.mode == "mock":
@@ -204,6 +205,7 @@ class LLM:
         user = f"文献片段：\n{text}\n\n上下文：{context or '无'}\n\n请输出三元组 JSON 数组。"
         raw = _openai_chat([{"role": "system", "content": system},
                             {"role": "user", "content": user}])
+        self.last_raw = raw or ""
         out = _extract_json_array(raw)
         cleaned = []
         for t in out:

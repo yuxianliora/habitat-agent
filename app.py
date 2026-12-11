@@ -685,12 +685,41 @@ if page == "文献管理":
 
     st.divider()
     st.subheader("五、运行抽取流水线")
-    docs = [x["doc_id"] for x in store.list_literature()
-            if x["verify_status"] in ("verified", "user_uploaded") and x.get("path")]
-    st.caption(f"有正文、可抽取的文献 {len(docs)} 篇（没有正文的只登记题录，不参与抽取）")
+    all_docs = [x for x in store.list_literature()
+                if x["verify_status"] in ("verified", "user_uploaded") and x.get("path")]
+    st.caption(f"有正文、可抽取的文献 {len(all_docs)} 篇（没有正文的只登记题录，不参与抽取）")
+    doc_label, doc_done = {}, {}
+    for x in all_docs:
+        n_claim = len(store.list_claims(doc_id=x["doc_id"]))
+        doc_done[x["doc_id"]] = n_claim
+        mark = f"已抽 {n_claim} 条" if n_claim else "还没抽"
+        doc_label[x["doc_id"]] = f"{x.get('title_zh') or x['title']}｜{mark}"
+    keys = [x["doc_id"] for x in all_docs]
+
+    if "pick_docs" not in st.session_state:
+        st.session_state["pick_docs"] = keys
+    st.session_state["pick_docs"] = [k for k in st.session_state["pick_docs"] if k in keys]
+
+    c1, c2, c3 = st.columns(3)
+    if c1.button("全选", use_container_width=True):
+        st.session_state["pick_docs"] = keys
+        st.rerun()
+    if c2.button("只选还没抽过的", use_container_width=True):
+        st.session_state["pick_docs"] = [k for k in keys if not doc_done[k]]
+        st.rerun()
+    if c3.button("全不选", use_container_width=True):
+        st.session_state["pick_docs"] = []
+        st.rerun()
+
+    picked = st.multiselect("这次抽哪几篇（从这里勾，只抽勾中的，其余不碰）",
+                            keys, format_func=lambda k: doc_label.get(k, k),
+                            key="pick_docs")
+    st.caption(f"已勾 {len(picked)} 篇。勾中的、还没抽过的才会真的调模型；"
+               "已抽过的默认跳过（要重抽就勾下面那个强制）。")
     force = st.checkbox("强制重新抽取已抽过的文献（会重新消耗模型调用；证据编号不变、已打的分数保留）",
                         value=False)
-    if st.button("开始流水线", type="primary", disabled=not docs):
+    if st.button("开始流水线（一条龙跑到底，不用再点别的）", type="primary", disabled=not picked):
+        docs = list(picked)
         n_stage = len(pipeline.STAGE_ZH)
         t_start = time.time()
         lines: list[str] = []
@@ -726,7 +755,17 @@ if page == "文献管理":
         if hasattr(store, "flush_now"):
             store.flush_now()         # 抽完立刻写回云端，别等下次读操作
         st.session_state["run_id"] = res["run_id"]
-        st.success(f"运行编号 {res['run_id']}")
+        # 一条龙：跑完顺手按当前证据把关系边重建好，不用再去点下面那个按钮
+        n_edges = 0
+        try:
+            n_edges = pipeline.rebuild_edges(store)
+            if hasattr(store, "flush_now"):
+                store.flush_now()
+        except Exception as e:  # noqa: BLE001
+            st.warning(f"关系边重建没成功（{type(e).__name__}: {e}），数据已经存好，"
+                       "不影响抽取结果。")
+        st.success(f"全部跑完，运行编号 {res['run_id']}。"
+                   f"关系边已按当前证据重建 {n_edges} 条，不用再点别的。")
         if res.get("skipped_docs"):
             st.warning("这 " + str(len(res["skipped_docs"])) +
                        " 篇之前已经抽过，本次跳过、没有重复抽取：" +
@@ -735,7 +774,8 @@ if page == "文献管理":
         if not res["summary"] and not res.get("skipped_docs"):
             st.info("没有可抽取的新文献。")
         for stage, cnt in res["summary"].items():
-            st.markdown(f"- {stage}：{'失败' if cnt < 0 else cnt}")
+            st.markdown(f"- {pipeline.STAGE_ZH.get(stage, stage)}："
+                        f"{'失败' if cnt < 0 else str(cnt) + ' 条'}")
         flush_store()
 
     if st.session_state.get("run_id"):

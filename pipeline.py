@@ -160,7 +160,11 @@ def _stage_extract(ctx: dict) -> tuple[str, int]:
                               f"｜原文“{_short(t.get('quote'), 48)}”")
             count += got
             got_doc += got
-            _say(ctx, f"　　{where} 这块共抽出 {got} 条（这篇累计 {got_doc} 条）")
+            if got == 0:
+                raw = _short(getattr(ctx["llm"], "last_raw", "") or "", 100)
+                _say(ctx, f"　　{where} 这块 0 条。模型原样返回：“{raw or '（空）'}”")
+            else:
+                _say(ctx, f"　　{where} 这块共抽出 {got} 条（这篇累计 {got_doc} 条）")
         _say(ctx, f"《{name}》抽完：{got_doc} 条三元组进证据池")
     return "ok", count
 

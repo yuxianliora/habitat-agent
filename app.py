@@ -212,8 +212,28 @@ if page == "文献管理":
         oj = c4.checkbox("只取正式期刊论文（排除预印本、会议摘要、学位论文）",
                          value=True)
         sc = c5.checkbox("按被引次数从高到低取（先要学界认可度高的）", value=False)
+        links_only = st.checkbox("只给我链接清单（不入库、不下载、不翻译，也不花钱）",
+                                 value=False)
         go = st.form_submit_button("检索并校验")
-    if go:
+    if go and links_only:
+        items = search.search_works(q, limit=lim, from_year=int(fy) or None,
+                                    only_journal=oj, sort_by_cited=sc,
+                                    per_page=max(lim, 10))
+        if not items:
+            st.info("这个主题一条都没搜到。换个检索词，或把起始年份调早。")
+        else:
+            st.markdown(f"**{len(items)} 条链接**，点题目跳到出版社页面；学校买了库就能直接下 PDF，"
+                        "下完拖到下面「二、上传我自己的 PDF」，一次全入库。")
+            for it in items:
+                doi = (it.get("doi") or "").strip()
+                name = (it.get("title") or "").strip()[:95] or "（无标题）"
+                if doi:
+                    st.markdown(f"- [{name}](https://doi.org/{doi})")
+                else:
+                    st.markdown(f"- {name}")
+                st.caption(f"　{it.get('year') or '年份未知'} 年　被引 {it.get('cited_by') or 0} 次　"
+                           f"编号 {doi or '没有（按题目去百度学术搜）'}")
+    elif go:
         with st.spinner("正在检索与校验……"):
             res = search.harvest(q, lim, dl, int(fy) or None, store=store,
                                  log=lambda *_: None,
@@ -251,55 +271,62 @@ if page == "文献管理":
                     st.caption(f"　{tail}")
 
     st.divider()
-    st.subheader("二、上传我自己的 PDF")
-    st.caption("出版社反爬取不到全文的文献，由课题组自己发进来，走人工上传通道，单独标注。")
-    up = st.file_uploader("支持 PDF / TXT / MD", type=["pdf", "txt", "md"])
-    if up is not None:
-        dst = config.DOC_DIR / up.name
-        # 先落成临时文件：确认不是重复文献之后再改名，避免把库里已有的正文覆盖掉
-        tmp = dst.with_name(f"{dst.stem}.__upload__{dst.suffix}")
-        if st.button("解析并入库"):
-            tmp.write_bytes(up.getbuffer())
-            result = verify.verify_uploaded_file(tmp)
-            if result["status"] == "invalid":
-                tmp.unlink(missing_ok=True)
-                st.error(f"文件不可用：{result['reason']}")
-            else:
+    st.subheader("二、上传我自己的 PDF（可一次拖一堆）")
+    st.caption("学校图书馆有权限的论文，你自己点开下载成 PDF，全选拖进来，一次就能全入库；"
+               "重复的文件自动跳过。入库后到下面「五、运行抽取流水线」跑一遍，证据才进图。")
+    ups = st.file_uploader("支持 PDF / TXT / MD，可多选", type=["pdf", "txt", "md"],
+                           accept_multiple_files=True)
+    if ups:
+        st.caption(f"已选 {len(ups)} 个文件。")
+        if st.button("全部解析并入库", type="primary"):
+            done, duped, failed = [], [], []
+            for up in ups:
+                dst = config.DOC_DIR / up.name
+                tmp = dst.with_name(f"{dst.stem}.__upload__{dst.suffix}")
+                try:
+                    tmp.write_bytes(up.getbuffer())
+                    result = verify.verify_uploaded_file(tmp)
+                except Exception as e:  # noqa: BLE001
+                    failed.append((up.name, f"读不了：{e}"))
+                    tmp.unlink(missing_ok=True)
+                    continue
+                if result["status"] == "invalid":
+                    tmp.unlink(missing_ok=True)
+                    failed.append((up.name, result["reason"]))
+                    continue
                 same_file = store.find_literature(file_hash=result.get("file_hash") or "")
                 if same_file:
                     tmp.unlink(missing_ok=True)
-                    st.info(
-                        "**这个文件之前传过，内容一模一样，没有重复入库。**\n\n"
-                        f"库里那条：{same_file.get('title_zh') or same_file['title']}"
-                        f"（编号 {same_file['doc_id']}，入库时判定 {same_file['verify_status']}）。\n\n"
-                        "想重新抽它的关系，到下面「开始流水线」跑一次即可，不用再传文件。")
-                else:
-                    guess = verify.guess_title(result.get("text") or "")
-                    dup = store.find_literature_fuzzy(guess) if guess else None
-                    if dup:
-                        tmp.unlink(missing_ok=True)
-                        st.info(
-                            "**这篇之前已经入库了，没有再存一遍。**\n\n"
-                            f"库里那条：{dup.get('title_zh') or dup['title']}"
-                            f"（编号 {dup['doc_id']}，判定 {dup['verify_status']}）。\n\n"
-                            "想重新抽它的关系，到下面「开始流水线」跑一次即可，不用再传文件。")
-                    else:
-                        same_title = store.find_literature(title=pathlib.Path(up.name).stem)
-                        if same_title:
-                            st.warning(
-                                f"注意：库里已经有一篇同名文献《{same_title['title']}》"
-                                f"（编号 {same_title['doc_id']}），但文件内容不同。"
-                                "如果这只是同一篇的另一个版本，这次可以不用传；"
-                                "确实不同（例如修订版、不同译本），再往下入库。")
-                        tmp.replace(dst)
-                        doc_id = store.upsert_literature({
-                            "title": pathlib.Path(up.name).stem,
-                            "doi": "", "year": 0, "source": "user_upload",
-                            "verify_status": result["status"],
-                            "verify_reason": result["reason"],
-                            "path": str(dst), "file_hash": result.get("file_hash"),
-                        })
-                        st.success(f"已入库，编号 {doc_id}，正文 {result.get('char_count')} 字符")
+                    duped.append((up.name, same_file.get("title_zh") or same_file["title"]))
+                    continue
+                guess = verify.guess_title(result.get("text") or "")
+                dup = store.find_literature_fuzzy(guess) if guess else None
+                if dup:
+                    tmp.unlink(missing_ok=True)
+                    duped.append((up.name, dup.get("title_zh") or dup["title"]))
+                    continue
+                tmp.replace(dst)
+                doc_id = store.upsert_literature({
+                    "title": pathlib.Path(up.name).stem,
+                    "doi": "", "year": 0, "source": "user_upload",
+                    "verify_status": result["status"],
+                    "verify_reason": result["reason"],
+                    "path": str(dst), "file_hash": result.get("file_hash"),
+                })
+                done.append((up.name, doc_id, result.get("char_count")))
+            if done:
+                try:
+                    flush_store()
+                except Exception:  # noqa: BLE001
+                    pass
+            st.success(f"新入库 {len(done)} 篇，已有的跳过 {len(duped)} 篇，失败 {len(failed)} 篇。")
+            for name, doc_id, n in done:
+                st.markdown(f"✅ **{name}**　正文 {n} 字符　编号 {doc_id}")
+            for name, title in duped:
+                st.markdown(f"⏭ **{name}**　库里已有：{title}")
+            for name, why in failed:
+                st.markdown(f"❌ **{name}**　{why}")
+            st.caption("已入库的这才有正文，还没有证据。去下面「五、运行抽取流水线」点一下就抽。")
 
     st.divider()
     st.subheader("三、只给论文编号或题目也能登记")

@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import os
 import pathlib
+import urllib.parse
 
 import streamlit as st
 from streamlit.components.v1 import html as st_html
 
 import config
 import ask
+import docget
 import eval_extraction
 import evidence_view
 import expert
@@ -507,6 +509,67 @@ if page == "文献管理":
             for name, why in failed:
                 st.markdown(f"❌ **{name}**　{why}")
             st.caption("已入库的这才有正文，还没有证据。去下面「五、运行抽取流水线」点一下就抽。")
+
+    st.markdown("**或者：把 PDF 的网址复制进来，本站替你去取（不用先存到电脑上）**")
+    st.caption("在浏览器里右键论文的 PDF 按钮 → 复制链接，粘到下面这一行。"
+               "浏览器不让网页读剪贴板里的文件，所以文件本身没法直接粘，粘链接是等价的做法。")
+    paste_url = st.text_input("PDF 网址（以 .pdf 结尾的最好）", key="paste_url",
+                              placeholder="https://…/xxx.pdf")
+    if st.button("从网址取回来入库", key="paste_go"):
+        if not paste_url.strip():
+            st.warning("上面这行还空着，先把 PDF 的网址粘进去。")
+        else:
+            with st.spinner("正在下载……"):
+                data, err = docget.fetch_pdf(paste_url.strip())
+            if not data:
+                st.error(f"没取到：{err}。这条链接可能要求登录、或者是预览页不是文件本身。"
+                         "退回上面那个上传框，把 PDF 存到电脑再拖进来。")
+            else:
+                fname = urllib.parse.unquote(paste_url.split("?")[0].rstrip("/").split("/")[-1])
+                if not fname.lower().endswith((".pdf", ".txt", ".md")):
+                    fname += ".pdf"
+                dst = config.DOC_DIR / fname
+                dst.write_bytes(data)
+                result = verify.verify_uploaded_file(dst)
+                if result["status"] == "invalid":
+                    st.error(f"取回来了但读不了：{result['reason']}")
+                else:
+                    same_file = store.find_literature(file_hash=result.get("file_hash") or "")
+                    guess = verify.guess_title(result.get("text") or "")
+                    dup = same_file or (store.find_literature_fuzzy(guess) if guess else None)
+                    if dup and (dup.get("path") or "") and pathlib.Path(dup["path"]).exists():
+                        st.info(f"这篇库里已经有了：{dup.get('title_zh') or dup['title']}，不用再取。")
+                    elif dup:
+                        store.upsert_literature({
+                            "doc_id": dup["doc_id"],
+                            "title": dup.get("title") or pathlib.Path(fname).stem,
+                            "doi": dup.get("doi") or "", "year": dup.get("year") or 0,
+                            "source": dup.get("source") or "user_upload",
+                            "verify_status": dup.get("verify_status") or result["status"],
+                            "verify_reason": result.get("reason") or dup.get("verify_reason"),
+                            "path": str(dst), "file_hash": result.get("file_hash"),
+                            "title_sim": dup.get("title_sim") or 0,
+                        })
+                        try:
+                            flush_store()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        st.success(f"🩹 《{dup.get('title_zh') or dup['title']}》原来只有题录，"
+                                   f"现在补上正文 {result.get('char_count')} 字符。")
+                    else:
+                        doc_id = store.upsert_literature({
+                            "title": pathlib.Path(fname).stem, "doi": "", "year": 0,
+                            "source": "user_upload",
+                            "verify_status": result["status"],
+                            "verify_reason": result.get("reason"),
+                            "path": str(dst), "file_hash": result.get("file_hash"),
+                        })
+                        try:
+                            flush_store()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        st.success(f"✅ 新入库：{fname}，正文 {result.get('char_count')} 字符，"
+                                   f"编号 {doc_id}。去「五、运行抽取流水线」抽证据。")
 
     st.divider()
     st.subheader("三、只给论文编号或题目也能登记")

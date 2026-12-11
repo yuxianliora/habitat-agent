@@ -44,6 +44,20 @@ def _paper_url(lit: dict) -> str:
     return "https://xueshu.baidu.com/s?wd=" + urllib.parse.quote(lit.get("title") or "")
 
 
+def _deleter(store):
+    """找出真正能删文献的那个函数。
+
+    云端存储外面包了一层「写完整库备份到云端」的壳，壳如果没把删除方法转出来，
+    就直接钻进壳里面那层去拿——不然页面会误以为删不了。
+    """
+    fn = getattr(store, "delete_literature", None)
+    if callable(fn):
+        return fn
+    inner = getattr(store, "_inner", None)
+    fn = getattr(inner, "delete_literature", None)
+    return fn if callable(fn) else None
+
+
 def _read_text(path: str, limit: int = 20000) -> str:
     try:
         return pathlib.Path(path).read_text(encoding="utf-8", errors="ignore")[:limit]
@@ -162,14 +176,15 @@ def render(store) -> None:
                 if synthetic:
                     st.warning("这是演示用合成文本，留着会当证据用，建议删掉。")
                 st.caption("删掉之后：它的正文、证据一起作废，关系边按剩下的证据重建。这一步不可撤销。")
-                if not hasattr(store, "delete_literature"):
-                    st.info("现在连的是图数据库后端，页面删除还没接上去。切回文件库"
-                            "（环境变量 HABITAT_GRAPH_BACKEND=sqlite）就能在这儿删。")
+                do_delete = _deleter(store)
+                if do_delete is None:
+                    st.info("这台服务器上的数据库版本还不支持在本页删除，这篇先留着。"
+                            "要在页面上删，得让管理员把后端换成文件库。")
                 else:
                     rm_file = st.checkbox("连 data/docs 里的文件一起删", value=True,
                                           key=f"rmfile_{doc_id}")
                     if st.button("确认删除", key=f"del_{doc_id}", type="primary"):
-                        res = store.delete_literature(doc_id, remove_file=rm_file)
+                        res = do_delete(doc_id, remove_file=rm_file)
                         if res.get("ok"):
                             try:
                                 n_edge = pipeline.rebuild_edges(store)

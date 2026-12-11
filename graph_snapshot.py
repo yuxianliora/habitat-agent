@@ -193,3 +193,10 @@ class SnapshotStore:
     def flush_now(self) -> tuple[bool, str]:
         self._last = time.monotonic()
         return push()
+
+    def delete_literature(self, doc_id: str, remove_file: bool = False) -> dict:
+        """删文献是写操作，必须显式转出来：删完立刻回存云端，否则重启又回来了。"""
+        result = self._inner.delete_literature(doc_id, remove_file=remove_file)
+        self._dirty = True
+        self.flush_now()
+        return result

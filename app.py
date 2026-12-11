@@ -430,7 +430,7 @@ if page == "文献管理":
     if ups:
         st.caption(f"已选 {len(ups)} 个文件。")
         if st.button("全部解析并入库", type="primary"):
-            done, duped, failed = [], [], []
+            done, duped, failed, patched = [], [], [], []
             for up in ups:
                 dst = config.DOC_DIR / up.name
                 tmp = dst.with_name(f"{dst.stem}.__upload__{dst.suffix}")
@@ -453,8 +453,32 @@ if page == "文献管理":
                 guess = verify.guess_title(result.get("text") or "")
                 dup = store.find_literature_fuzzy(guess) if guess else None
                 if dup:
-                    tmp.unlink(missing_ok=True)
-                    duped.append((up.name, dup.get("title_zh") or dup["title"]))
+                    has_body = bool((dup.get("path") or "").strip()) and \
+                        pathlib.Path(dup.get("path") or "").exists()
+                    if has_body:
+                        tmp.unlink(missing_ok=True)
+                        duped.append((up.name, dup.get("title_zh") or dup["title"]))
+                        continue
+                    # 库里只有题录、没有正文：这次上传正好把正文补上，不新建一条
+                    tmp.replace(dst)
+                    store.upsert_literature({
+                        "doc_id": dup["doc_id"],
+                        "title": dup.get("title") or pathlib.Path(up.name).stem,
+                        "doi": dup.get("doi") or "", "year": dup.get("year") or 0,
+                        "source": dup.get("source") or "user_upload",
+                        "verify_status": dup.get("verify_status") or result["status"],
+                        "verify_reason": result.get("reason") or dup.get("verify_reason"),
+                        "path": str(dst), "file_hash": result.get("file_hash"),
+                        "title_sim": dup.get("title_sim") or 0,
+                    })
+                    try:
+                        with store._conn() as _c:
+                            _c.execute("UPDATE literature SET file_hash=? WHERE doc_id=?",
+                                       (result.get("file_hash"), dup["doc_id"]))
+                    except Exception:  # noqa: BLE001
+                        pass
+                    patched.append((up.name, dup.get("title_zh") or dup["title"],
+                                    result.get("char_count")))
                     continue
                 tmp.replace(dst)
                 doc_id = store.upsert_literature({
@@ -465,14 +489,17 @@ if page == "文献管理":
                     "path": str(dst), "file_hash": result.get("file_hash"),
                 })
                 done.append((up.name, doc_id, result.get("char_count")))
-            if done:
+            if done or patched:
                 try:
                     flush_store()
                 except Exception:  # noqa: BLE001
                     pass
-            st.success(f"新入库 {len(done)} 篇，已有的跳过 {len(duped)} 篇，失败 {len(failed)} 篇。")
+            st.success(f"新入库 {len(done)} 篇，给已有题录补上正文 {len(patched)} 篇，"
+                       f"已有的跳过 {len(duped)} 篇，失败 {len(failed)} 篇。")
             for name, doc_id, n in done:
                 st.markdown(f"✅ **{name}**　正文 {n} 字符　编号 {doc_id}")
+            for name, title, n in patched:
+                st.markdown(f"🩹 **{name}**　《{title}》原来只有题录，现在补上正文 {n} 字符")
             for name, title in duped:
                 st.markdown(f"⏭ **{name}**　库里已有：{title}")
             for name, why in failed:

@@ -964,10 +964,95 @@ if page == "文献管理":
               "主语": c["s_name"], "关系": _rel(c), "宾语": c["o_name"],
               "页": c.get("page") or "-", "章节": _sec(c),
               "为什么是这个状态": _why(c),
-              "依据的原文": _q(c, 120)}
+              "依据（摘要，完整段落见下）": _q(c, 50)}
              for i, c in enumerate(cl, 1)],
             use_container_width=True, hide_index=True, height=min(420, 60 + 35 * len(cl)),
         )
+
+        # ---------------- 把每条证据放回它所在的那段原文 ----------------
+        chunks = {}
+        try:
+            chunks = {x["chunk_id"]: x for x in (store.list_chunks(pick_doc) or [])}
+        except Exception:
+            chunks = {}
+        n_chunks = len(chunks)
+
+        def _nws(x: str) -> str:
+            """PDF 抽出来的文字换行乱七八糟，先压成一行再比对。"""
+            return " ".join((x or "").split())
+
+        def _para(c: dict) -> tuple[str, str, str, bool]:
+            """返回（前文, 依据句, 后文, 是否在原文中找到这句）。
+            找不到就说明模型给的引文和原文对不上，这条基本该作废。"""
+            body = _nws((chunks.get(c.get("chunk_id") or "") or {}).get("text"))
+            q = _nws(c.get("quote"))
+            if not body or not q:
+                return "", q, "", False
+            i = body.find(q)
+            if i < 0:
+                i = body.lower().find(q.lower())
+            if i < 0:
+                head = body[:700] + ("…" if len(body) > 700 else "")
+                return head, q, "", False
+            real = body[i:i + len(q)]
+            start = max(0, i - 380)
+            for sep in (". ", "? ", "! ", "。” ", "。 "):
+                k = body.rfind(sep, start, i)
+                if k >= 0:
+                    start = k + len(sep)
+                    break
+            end = min(len(body), i + len(q) + 380)
+            cut = -1
+            for sep in (". ", "? ", "! ", "。” ", "。 "):
+                j = body.find(sep, i + len(q), end)
+                if j >= 0 and (cut < 0 or j < cut):
+                    cut = j + len(sep)
+            if cut > 0:
+                end = cut
+            pre = ("…" if start > 0 else "") + body[start:i]
+            post = body[i + len(q):end] + ("…" if end < len(body) else "")
+            return pre, real, post, True
+
+        def _mk(x: str) -> str:
+            """原文偶尔带 * _ [ 这些符号，交给 markdown 前先转义，别被吃掉。"""
+            for sym in ("\\", "*", "_", "`", "["):
+                x = x.replace(sym, "\\" + sym)
+            return x
+
+        doc_title = next((x.get("title_zh") or x["title"] for x, _ in with_claims
+                          if x["doc_id"] == pick_doc), pick_doc)
+        st.markdown("**原文段落**：加粗的那几句就是模型抽出来当依据的原句，前后是它所在的那一段上下文。")
+        how = st.radio("原文看多少", ["整段全展开（往下翻就行）", "只看我选的一条"],
+                       horizontal=True, key="para_how")
+        if how == "只看我选的一条":
+            kk = st.selectbox("看第几条", list(range(1, len(cl) + 1)),
+                              format_func=lambda i: _cl_label(cl[i - 1]), key="para_pick")
+            show_ids = {cl[kk - 1]["claim_id"]}
+        else:
+            show_ids = {c["claim_id"] for c in cl}
+        if mode != "英文原文（不翻译，不花钱）" and not zh_cache:
+            st.caption("想把依据句一起看中文，先在上面点一下“翻成中文”那个按钮。")
+        for i, c in enumerate(cl, 1):
+            if c["claim_id"] not in show_ids:
+                continue
+            pre, real, post, found = _para(c)
+            ch_now = chunks.get(c.get("chunk_id") or "") or {}
+            head = (f"第 {i} 条 · {ST_ZH.get(c['review_status'], c['review_status'])}"
+                    f" · {_lv(c)} · {c['s_name']} —{_rel(c)}→ {c['o_name']}"
+                    f" · 第 {c.get('page') or '-'} 页 · {_sec(c)}")
+            if n_chunks:
+                head += f" · 全文第 {ch_now.get('seq') or '?'} 块（共 {n_chunks} 块）"
+            st.markdown(head)
+            if not found:
+                st.caption("⚠ 模型给的那句引文在这篇原文里找不到（这就是它被判作废的原因）。下面是它所在那块原文的开头，你自己看：")
+                st.markdown("> " + _mk(pre))
+            else:
+                st.markdown(_mk(pre) + " **" + _mk(real) + "** " + _mk(post))
+                zh = zh_cache.get((c["claim_id"], c.get("quote") or ""), "")
+                if zh:
+                    st.caption("依据句中文：" + zh)
+            st.caption(f"出处：《{doc_title}》· {_sec(c)} · 第 {c.get('page') or '-'} 页")
+            st.divider()
 
         def _del_and_refresh(ids: list[str], what: str) -> None:
             n = store.delete_claims(ids) if hasattr(store, "delete_claims") else 0

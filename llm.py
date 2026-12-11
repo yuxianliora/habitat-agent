@@ -42,6 +42,22 @@ def runtime_active() -> bool:
     return bool(_rt("key"))
 
 
+def set_cross(key: str = "", base: str = "", model: str = "") -> None:
+    """登记“第二个模型”（交叉验证用）。和主模型分开存，互不覆盖。"""
+    _TLS.key2 = (key or "").strip()
+    _TLS.base2 = (base or "").strip()
+    _TLS.model2 = (model or "").strip()
+    globals()["_cross"] = None
+
+
+def cross_active() -> bool:
+    return bool(getattr(_TLS, "key2", ""))
+
+
+def _rt2(name: str, default: str = "") -> str:
+    return getattr(_TLS, name + "2", "") or default
+
+
 # ------------------------------------------------------------------ 工具
 
 def _post_json(url: str, payload: dict, headers: dict, timeout: int) -> dict:
@@ -184,22 +200,28 @@ def reset_usage() -> None:
     USAGE.update({"calls": 0, "prompt_tokens": 0, "completion_tokens": 0})
 
 
-def _openai_chat(messages: list[dict], max_tokens: int = 1200) -> str:
+def _openai_chat(messages: list[dict], max_tokens: int = 1200, slot: str = "main") -> str:
     # 硬闸门：要求自带 key 的时候，访客没填就一步都不许调，免得拿站长的余额埋单
-    if config.REQUIRE_OWN_KEY and not runtime_active():
-        raise RuntimeError("本站不代付模型费用：请在左侧「用我自己的 API Key」里填上你自己的 key，"
-                           "填完再点一次。")
+    if config.REQUIRE_OWN_KEY:
+        if slot == "main" and not runtime_active():
+            raise RuntimeError("本站不代付模型费用：请在左侧「用我自己的 API Key」里填上你自己的 key，"
+                               "填完再点一次。")
+        if slot == "cross" and not cross_active():
+            raise RuntimeError("交叉验证要用第二个模型的 key：请在左侧「第二个模型（可选）」里填上。")
+    key = _rt("key", config.LLM_API_KEY) if slot == "main" else _rt2("key", "")
+    base = _rt("base", config.LLM_BASE_URL) if slot == "main" else _rt2("base", "")
+    model = _rt("model", config.LLM_MODEL) if slot == "main" else _rt2("model", "")
     payload = {
-        "model": _rt("model", config.LLM_MODEL),
+        "model": model,
         "messages": messages,
         "temperature": config.LLM_TEMPERATURE,
         "max_tokens": max_tokens,
     }
     headers = {
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {_rt('key', config.LLM_API_KEY)}",
+        "Authorization": f"Bearer {key}",
     }
-    resp = _post_json(f"{_rt('base', config.LLM_BASE_URL).rstrip('/')}/chat/completions",
+    resp = _post_json(f"{base.rstrip('/')}/chat/completions",
                       payload, headers, config.LLM_TIMEOUT)
     usage = resp.get("usage") or {}
     USAGE["calls"] += 1
@@ -222,9 +244,13 @@ def _relation_desc() -> str:
 # ------------------------------------------------------------------ 对外接口
 
 class LLM:
-    def __init__(self, mode: str | None = None):
+    def __init__(self, mode: str | None = None, slot: str = "main"):
+        self.slot = slot
         # 访客自己填了 key，就必须走真实接口，不能因为站长配的是 mock 就把他按在 mock 上
-        self.mode = "openai" if runtime_active() else (mode or config.LLM_MODE).lower()
+        if slot == "cross":
+            self.mode = "openai" if cross_active() else (mode or "mock").lower()
+        else:
+            self.mode = "openai" if runtime_active() else (mode or config.LLM_MODE).lower()
         self.last_raw = ""       # 上一次模型原始返回，抽空时用来查“为什么一条都没抽到”
 
     def extract_triples(self, text: str, context: str = "") -> list[dict]:
@@ -233,7 +259,7 @@ class LLM:
         system = _EXTRACT_SYSTEM.format(entity_types=_entity_desc(), relations=_relation_desc())
         user = f"文献片段：\n{text}\n\n上下文：{context or '无'}\n\n请输出三元组 JSON 数组。"
         raw = _openai_chat([{"role": "system", "content": system},
-                            {"role": "user", "content": user}])
+                            {"role": "user", "content": user}], slot=self.slot)
         self.last_raw = raw or ""
         out = _extract_json_array(raw)
         cleaned = []
@@ -256,7 +282,7 @@ class LLM:
             return _mock_nli(premise, hypothesis)
         raw = _openai_chat([{"role": "system", "content": _NLI_SYSTEM},
                             {"role": "user", "content": f"原文：{premise}\n\n断言：{hypothesis}"}],
-                           max_tokens=16)
+                           max_tokens=16, slot=self.slot)
         low = raw.strip().lower()
         for label in ("contradict", "entail", "neutral"):
             if label in low:
@@ -275,3 +301,14 @@ def get_llm(mode: str | None = None) -> LLM:
     if _default is None:
         _default = LLM()
     return _default
+
+
+_cross: LLM | None = None
+
+
+def get_cross_llm() -> LLM:
+    """第二个模型（交叉验证用）。没填它的 key 时 mode 是 mock，界面上会提示。"""
+    global _cross
+    if _cross is None:
+        _cross = LLM(slot="cross")
+    return _cross

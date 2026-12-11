@@ -18,6 +18,7 @@ import config
 import ask
 import docget
 import eval_extraction
+import eval_cross
 import evidence_view
 import expert
 import graph
@@ -286,10 +287,32 @@ if st.session_state.get("my_key"):
     llm_mod.set_runtime(st.session_state.get("my_key", ""),
                         st.session_state.get("my_base", ""),
                         st.session_state.get("my_model", ""))
+
+# ---------------- 第二个模型：可选，只用来交叉验证“你到底抽得准不准”
+st.session_state.setdefault("cr_base", "https://api.openai.com/v1")
+st.session_state.setdefault("cr_model", "gpt-4o-mini")
+with st.sidebar.expander("② 第二个模型（可选，用来交叉验证）", expanded=False):
+    st.caption("换一个模型独立把原文再抽一遍，两个都抽到的才叫稳。"
+               "不填也能用全站，只是交叉验证按钮会灰着。别填和主模型同一个，那样等于自己跟自己比。")
+    st.text_input("第二个模型的 Key", type="password", key="cr_key")
+    st.text_input("接口地址", key="cr_base",
+                  help="OpenAI: https://api.openai.com/v1；豆包方舟、DeepSeek 也兼容。")
+    st.text_input("模型名", key="cr_model")
+    if st.button("用这个第二个模型", use_container_width=True):
+        llm_mod.set_cross(st.session_state.get("cr_key", ""),
+                          st.session_state.get("cr_base", ""),
+                          st.session_state.get("cr_model", ""))
+        st.rerun()
+
+if st.session_state.get("cr_key"):
+    llm_mod.set_cross(st.session_state.get("cr_key", ""),
+                      st.session_state.get("cr_base", ""),
+                      st.session_state.get("cr_model", ""))
 client = llm_mod.get_llm()
 
 # 能不能花钱调模型：填了自己的 key 才行（站长那把不会被白用）
 MODEL_OK = (not config.REQUIRE_OWN_KEY) or llm_mod.runtime_active()
+CROSS_OK = llm_mod.cross_active()
 if not MODEL_OK:
     st.sidebar.error("还没填自己的 API Key：抽取、翻译、问答都用不了，只能看已有数据。")
 else:
@@ -1814,7 +1837,54 @@ else:
             st.warning(f"{a['code']} {a['title']}｜{a['evidence']}")
 
     st.divider()
-    st.subheader("三、这套系统一共设了几道关卡")
+    st.subheader("三、换个模型独立再抽一遍（交叉验证）")
+    st.caption("一个模型自己抽、自己判，容易“自我感觉良好”。这里让第二个模型把同样几块原文重新抽一遍："
+               "两边都抽到的才叫稳；只有一边抽到的，就是最该人工看原文的地方。要花第二个模型的钱。")
+    if not CROSS_OK:
+        st.info("先在左侧「② 第二个模型（可选，用来交叉验证）」里填它的 key，这个按钮才能用。")
+    _cds = [x for x in store.list_literature()
+            if x.get("verify_status") in ("verified", "user_uploaded") and x.get("path")]
+    if _cds:
+        _ct = {x["doc_id"]: (x.get("title_zh") or x["title"] or x["doc_id"]) for x in _cds}
+        cc1, cc2 = st.columns([2, 1])
+        _pk = cc1.selectbox("拿哪篇试", list(_ct), format_func=lambda k: _ct[k][:50],
+                            key="cross_pick")
+        _nch = cc2.slider("只抽前几块（省钱）", 2, 20, 6, key="cross_n")
+        if st.button(f"用第二个模型抽这 {_nch} 块，比一比", disabled=not CROSS_OK):
+            with st.spinner("第二个模型正在逐块抽，几十秒到几分钟……"):
+                try:
+                    st.session_state["cross_r"] = eval_cross.cross_check(
+                        store, [_pk], llm_mod.get_cross_llm(), _nch)
+                except Exception as exc:  # noqa: BLE001
+                    st.error(f"没跑成：{type(exc).__name__}: {exc}")
+        _r = st.session_state.get("cross_r")
+        if _r:
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("两边一致率", f"{_r['agree_rate'] * 100:.0f}%")
+            m2.metric("两边都抽到", len(_r["both"]))
+            m3.metric("只有主模型抽到", len(_r["only_main"]))
+            m4.metric("只有第二个模型抽到", len(_r["only_second"]))
+            st.caption(f"这次重抽了 {_r['n_chunks']} 块（全篇共 {_r['n_chunk_total']} 块）。"
+                       "一致率高说明两个模型看法接近，不代表都对；只有一边抽到的那些，"
+                       "才是你该亲手翻原文核实的地方。")
+            if _r["errs"]:
+                st.error("第二个模型报错：" + _r["errs"][0])
+            _tab = ([{"哪边抽到的": "只有主模型", "主语": s,
+                      "关系": ontology.REL_LABEL.get(rel, rel), "宾语": o}
+                     for s, rel, o in _r["only_main"][:20]]
+                    + [{"哪边抽到的": "只有第二个模型", "主语": s,
+                        "关系": ontology.REL_LABEL.get(rel, rel), "宾语": o}
+                       for s, rel, o in _r["only_second"][:20]])
+            if _tab:
+                st.dataframe(_tab, use_container_width=True, hide_index=True)
+            else:
+                st.success("两边完全一致，没有分歧条目。")
+            if _r["gold_neg"]:
+                st.warning(f"注意：这次抽到的里面有 {len(_r['gold_neg'])} 条，"
+                           "人工标准答案判的是“不该抽”，优先处理这些。")
+
+    st.divider()
+    st.subheader("四、这套系统一共设了几道关卡")
     st.markdown(
         "- 第一关：这篇论文是真的吗——Crossref 和 OpenAlex 两个网站都查得到才收，查不到当编造丢掉；\n"
         "- 第二关：它抄的那句话在原文里吗——逐字到原文里搜，搜不到就不算数，再按话说得实不实分级；\n"
@@ -1824,6 +1894,7 @@ else:
 # ---------------------------------------------------------------- 收尾：英文自动中文
 # 页面全部画完后再统一翻，这样一页最多花一次调用；翻完重画，这一页的英文就都带中文了。
 zh_flush()
+
 
 
 

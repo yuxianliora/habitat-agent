@@ -1,0 +1,80 @@
+"""双模型交叉验证：用第二个模型把同一批原文再抽一遍，和主模型的结果逐条对。
+
+为什么要这个：一个模型自己抽、自己判，永远会“自己觉得自己对”。
+换一个模型独立抽一遍，两边都抽到的结论才算稳；只有一边抽到的，人工重点看。
+
+注意：这一步要真花钱（第二个模型按块调用），所以只在人点了按钮时跑，不自动跑。
+"""
+from __future__ import annotations
+
+import eval_extraction
+
+
+def _chunks(store, doc_ids: list[str], max_chunks: int) -> list[dict]:
+    out: list[dict] = []
+    for d in doc_ids:
+        chs = list(store.list_chunks(d) or [])
+        chs.sort(key=lambda x: (x.get("seq") or 0))
+        out.extend(chs[:max_chunks])
+    return out
+
+
+def cross_check(store, doc_ids: list[str], llm_cross, max_chunks: int = 8) -> dict:
+    """跑一次交叉验证。
+
+    返回：
+      n_chunks      这次实际重抽了几块
+      main          主模型（库里已有证据）在这几块里抽到的三元组
+      second        第二个模型新抽到的三元组
+      both/only_main/only_second
+      agree_rate    两个模型都抽到的 / 两边并集（越高说明越一致）
+      gold_pos/gold_neg  这几块涉及的、人工标准答案里判为“该抽到/不该抽”的条数
+      errs          第二个模型调用时的报错
+    """
+    chunks = _chunks(store, doc_ids, max_chunks)
+    chunk_ids = {c["chunk_id"] for c in chunks}
+
+    main: set[tuple[str, str, str]] = set()
+    for d in doc_ids:
+        for c in store.list_claims(doc_id=d):
+            if c.get("chunk_id") in chunk_ids:
+                main.add((c["s_name"], c["rel"], c["o_name"]))
+
+    second: set[tuple[str, str, str]] = set()
+    errs: list[str] = []
+    for ch in chunks:
+        try:
+            for t in llm_cross.extract_triples(ch.get("text") or ""):
+                if t.get("s_name") and t.get("o_name") and t.get("rel"):
+                    second.add((t["s_name"], t["rel"], t["o_name"]))
+        except Exception as exc:  # noqa: BLE001
+            errs.append(f"{type(exc).__name__}: {exc}")
+            break
+
+    both = main & second
+    only_main = main - second
+    only_second = second - main
+    union = main | second
+    rate = len(both) / len(union) if union else 0.0
+
+    # 顺手和人工标准答案对一下：这批块里，哪些结论是“该抽到”、哪些是“不该抽”
+    gold = eval_extraction.load_gold_store(store) or {}
+    lit = {d["doc_id"]: d for d in store.list_literature()}
+    pos: set[tuple[str, str, str]] = set()
+    neg: set[tuple[str, str, str]] = set()
+    for d in doc_ids:
+        doi = ((lit.get(d) or {}).get("doi") or "").strip()
+        g = gold.get(doi) or {}
+        pos |= set(g.get("pos") or ())
+        neg |= set(g.get("neg") or ())
+
+    return {
+        "n_chunks": len(chunks),
+        "n_chunk_total": sum(len(store.list_chunks(d) or []) for d in doc_ids),
+        "main": sorted(main), "second": sorted(second),
+        "both": sorted(both), "only_main": sorted(only_main),
+        "only_second": sorted(only_second),
+        "agree_rate": rate,
+        "gold_pos": sorted(pos & union), "gold_neg": sorted(neg & union),
+        "errs": errs,
+    }

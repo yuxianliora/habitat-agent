@@ -1238,6 +1238,7 @@ elif page == "图谱审核":
                 n_rel = orel.selectbox("关系", list(ontology.RELATIONS),
                                        index=list(ontology.RELATIONS).index(c["rel"])
                                        if c["rel"] in ontology.RELATIONS else 0,
+                                       format_func=lambda k: ontology.REL_LABEL.get(k, k),
                                        key=f"nr_{c['claim_id']}")
                 n_o = oo.text_input("宾语", value=c["o_name"], key=f"no2_{c['claim_id']}")
                 reason = st.text_input("改值理由（必填）", key=f"rs_{c['claim_id']}")

@@ -15,6 +15,7 @@ from streamlit.components.v1 import html as st_html
 import config
 import ask
 import eval_extraction
+import evidence_view
 import expert
 import graph
 import graph_snapshot
@@ -552,6 +553,13 @@ elif page == "知识图谱":
                 st.markdown(f"- **{e['s_name']}** —{ontology.REL_LABEL.get(e['rel'], e['rel'])}→ "
                             f"**{e['o_name']}**　置信度 {round(float(e['confidence']), 2)}　"
                             f"证据 {len(e.get('claim_ids', []))} 条")
+
+    st.divider()
+    st.subheader("每条关系是从哪篇文章、哪句话来的")
+    st.caption("图只能看形状，这一节回答评委一定会问的那句「你凭什么这么说」："
+               "每一条关系下面，摆着支撑它的原始证据——原句、哪篇文献、第几段、第几个字，"
+               "旁边有按钮直接打开那篇论文。原句对不上，这条关系就不该留。")
+    evidence_view.render(store)
 
     st.divider()
     st.subheader("图谱里有哪些东西")

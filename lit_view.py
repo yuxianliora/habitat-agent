@@ -180,6 +180,10 @@ def render(store) -> None:
                 if do_delete is None:
                     st.info("这台服务器上的数据库版本还不支持在本页删除，这篇先留着。"
                             "要在页面上删，得让管理员把后端换成文件库。")
+                    import sys as _sys
+                    _inner = getattr(store, "_inner", None)
+                    st.caption(f"诊断：外层 {type(store).__name__}｜内层 {type(_inner).__name__}｜"
+                               f"graph 模块 {getattr(_sys.modules.get('graph'), '__file__', '无')}")
                 else:
                     rm_file = st.checkbox("连 data/docs 里的文件一起删", value=True,
                                           key=f"rmfile_{doc_id}")

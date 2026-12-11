@@ -696,12 +696,13 @@ if page == "文献管理":
         lines: list[str] = []
         state = {"done": 0}
         bar = st.progress(0.0, text="准备开始……")
-        st.caption("下面是执行过程直播：每篇文献、每块正文、每条证据正在做什么都会逐行写出来，"
-                   "跑完可以在「运行日志」里翻完整记录。")
+        st.caption("下面是执行过程直播（**最新的一行在最上面**）：哪篇文章、哪一块正文、抽出了什么、"
+                   "依据哪句原文，都会逐行写出来。跑完可以在「运行日志」里翻完整记录。")
         live = st.empty()
 
         def _paint() -> None:
-            live.code("\n".join(lines[-45:]), language=None, height=340)
+            tail = list(reversed(lines[-120:]))
+            live.code("\n".join(tail), language=None, height=460, wrap_lines=True)
 
         def _log(msg: str) -> None:
             lines.append(f"[{time.time() - t_start:6.1f}s] {msg}")
@@ -713,7 +714,7 @@ if page == "文献管理":
             bar.progress(min(state["done"] / n_stage, 1.0),
                          text=f"第 {state['done']}/{n_stage} 步：{zh}")
             if status != "skipped":
-                lines.append(f"[{time.time() - t_start:6.1f}s] ✔ {zh}："
+                lines.append(f"[{time.time() - t_start:6.1f}s] ✔ {zh} 这一步完成："
                              f"{'失败' if cnt < 0 else cnt} 条")
                 _paint()
 

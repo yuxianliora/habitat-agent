@@ -9,6 +9,7 @@ INGEST -> LIT_VERIFY -> EXTRACT -> ONTOLOGY_CHECK -> TRIPLE_VERIFY
 from __future__ import annotations
 
 import argparse
+import pathlib
 import time
 import uuid
 
@@ -52,6 +53,24 @@ def _say(ctx: dict, msg: str) -> None:
             pass
 
 
+_SEC_ZH = {"abstract": "摘要", "introduction": "引言", "intro": "引言",
+           "methods": "方法", "method": "方法", "results": "结果",
+           "discussion": "讨论", "conclusion": "结论", "body": "正文"}
+
+
+def _sec(s) -> str:
+    s = (s or "body").strip().lower()
+    return _SEC_ZH.get(s, s)
+
+
+def _paper(ctx: dict, doc_id: str, cache: dict) -> str:
+    """这篇文献叫什么。缓存一下，别每条证据都去查一次库。"""
+    if doc_id not in cache:
+        lit = ctx["store"].get_literature(doc_id) or {}
+        cache[doc_id] = _short(lit.get("title") or doc_id, 22)
+    return cache[doc_id]
+
+
 def new_run_id() -> str:
     return time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:4]
 
@@ -83,7 +102,8 @@ def _stage_ingest(ctx: dict) -> tuple[str, int]:
             store.add_chunk(chunk)
             made += 1
         count += made
-        _say(ctx, f"《{name}》：正文 {len(text)} 字 → 切成 {made} 块，可以拿去抽了")
+        _say(ctx, f"《{name}》：正文 {len(text)} 字 → 切成 {made} 块"
+                  f"（文件 {pathlib.Path(path).name}），可以拿去抽了")
     return "ok", count
 
 
@@ -115,6 +135,7 @@ def _stage_lit_verify(ctx: dict) -> tuple[str, int]:
 def _stage_extract(ctx: dict) -> tuple[str, int]:
     """抽取候选三元组，全部先写进证据层，一条都不直接进知识层。"""
     store, llm, count = ctx["store"], ctx["llm"], 0
+    cache: dict = {}
     for n_doc, doc_id in enumerate(ctx["doc_ids"], 1):
         lit = store.get_literature(doc_id) or {}
         name = _short(lit.get("title") or doc_id)
@@ -126,14 +147,20 @@ def _stage_extract(ctx: dict) -> tuple[str, int]:
                   f"每块调一次模型")
         got_doc = 0
         for i, chunk in enumerate(chunks, 1):
+            where = f"{_sec(chunk.get('section'))}·第{i}/{len(chunks)}块·p{chunk.get('page') or '?'}"
             got = 0
             for t in extract.extract_from_chunk(chunk, llm, ctx["run_id"]):
                 store.add_claim(t)
                 got += 1
+                head = f"{t['s_name']} —{t['rel']}→ {t['o_name']}"
+                if t.get("review_status") == "expert_rejected":
+                    _say(ctx, f"　✗ {head}｜《{name}》{where}｜引文在原文里找不到，丢弃")
+                else:
+                    _say(ctx, f"　✓ {head}｜《{name}》{where}"
+                              f"｜原文“{_short(t.get('quote'), 48)}”")
             count += got
             got_doc += got
-            _say(ctx, f"　第 {i}/{len(chunks)} 块 → 抽出 {got} 条三元组"
-                      f"（这篇累计 {got_doc} 条）")
+            _say(ctx, f"　　{where} 这块共抽出 {got} 条（这篇累计 {got_doc} 条）")
         _say(ctx, f"《{name}》抽完：{got_doc} 条三元组进证据池")
     return "ok", count
 
@@ -144,6 +171,7 @@ def _stage_ontology(ctx: dict) -> tuple[str, int]:
     claims = store.list_claims(run_id=ctx["run_id"], status="pending")
     rejected = 0
     checked = 0
+    cache: dict = {}
     for c in claims:
         if float(c.get("confidence") or 0) > 0:
             continue                      # 已打过分的不重复判定
@@ -152,7 +180,8 @@ def _stage_ontology(ctx: dict) -> tuple[str, int]:
         if not ok:
             store.update_claim(c["claim_id"], review_status="expert_rejected", reject_reason=why)
             rejected += 1
-            _say(ctx, f"　驳回《{c['s_name']} —{c['rel']}→ {c['o_name']}》：{_short(why, 50)}")
+            _say(ctx, f"　✗ 驳回 {c['s_name']} —{c['rel']}→ {c['o_name']}"
+                      f"｜《{_paper(ctx, c.get('doc_id') or '', cache)}》｜{_short(why, 40)}")
     _say(ctx, f"本体校验：查了 {checked} 条，白名单驳回 {rejected} 条，"
               f"其余 {checked - rejected} 条进下一步核查")
     return "ok", rejected
@@ -165,26 +194,31 @@ def _stage_triple_verify(ctx: dict) -> tuple[str, int]:
               if float(c.get("confidence") or 0) == 0]
     scored = 0
     total = len(claims)
+    cache: dict = {}
     _say(ctx, f"要逐条核查 {total} 条（每条一次模型调用，这一步最慢）")
     for i, c in enumerate(claims, 1):
         quote = c.get("quote") or ""
         chunk = store.get_chunk(c["chunk_id"]) or {}
-        tag = f"《{_short(c['s_name'], 14)} —{c['rel']}→ {_short(c['o_name'], 14)}》"
+        tag = f"{c['s_name']} —{c['rel']}→ {c['o_name']}"
+        src = (f"《{_paper(ctx, c.get('doc_id') or '', cache)}》"
+               f"{_sec(c.get('section'))}·p{c.get('page') or '?'}")
         ok, _, _ = verify.check_quote_in_chunk(quote, chunk.get("text", ""))
         if not ok:
             store.update_claim(c["claim_id"], review_status="expert_rejected",
                                reject_reason="引文无法在原文定位")
-            _say(ctx, f"　{i}/{total} {tag}：原文里找不到这句引文，作废")
+            _say(ctx, f"　✗ {i}/{total} {tag}｜{src}｜原文里定位不到引文，作废")
             continue
         conf, level = verify.score_claim(c, quote, c.get("section", "body"), llm)
         if level == "reject":
             store.update_claim(c["claim_id"], confidence=conf, evidence_level="reject",
                                review_status="expert_rejected", reject_reason="证据强度不足")
-            _say(ctx, f"　{i}/{total} {tag}：{conf:.2f} 分，证据太弱，作废")
+            _say(ctx, f"　✗ {i}/{total} {tag}｜{src}｜{conf:.2f} 分，证据太弱，作废"
+                      f"｜原文“{_short(quote, 40)}”")
         else:
             store.update_claim(c["claim_id"], confidence=conf, evidence_level=level)
             scored += 1
-            _say(ctx, f"　{i}/{total} {tag}：{conf:.2f} 分，留作 {level}")
+            _say(ctx, f"　✓ {i}/{total} {tag}｜{src}｜{conf:.2f} 分，留作 {level}"
+                      f"｜原文“{_short(quote, 40)}”")
         if i % 20 == 0:
             _say(ctx, f"进度：核完 {i}/{total}，已留 {scored} 条")
     _say(ctx, f"核查结束：{total} 条里留下 {scored} 条，作废 {total - scored} 条")
@@ -238,6 +272,7 @@ def _stage_commit(ctx: dict) -> tuple[str, int]:
         groups.setdefault((c["s_name"], c["rel"], c.get("o_type")), []).append(c)
 
     committed = 0
+    cache: dict = {}
     for _key, items in groups.items():
         kept, folded = ontology.collapse_by_hierarchy(items)
         for c in kept:
@@ -246,12 +281,17 @@ def _stage_commit(ctx: dict) -> tuple[str, int]:
             store.materialize(c)
             store.set_claim_status(c["claim_id"], "expert_approved")
             committed += 1
+            _say(ctx, f"　＋ 建边 {c['s_name']} —{c['rel']}→ {c['o_name']}"
+                      f"｜证据来自《{_paper(ctx, c.get('doc_id') or '', cache)}》"
+                      f"（{c.get('confidence') or 0:.2f} 分）")
         for anc, target in folded:
             # 上级概念不单独成边，把它的证据挂到最细那一级上
             store.materialize({**anc, "o_name": target["o_name"], "o_type": target["o_type"]})
             store.set_claim_status(anc["claim_id"], "expert_approved",
                                    f"与 {target['o_name']} 互为上下位，已归并为同一条边的证据")
             committed += 1
+            _say(ctx, f"　＋ 归并 {anc['s_name']} —{anc['rel']}→ {anc['o_name']}"
+                      f" 到更细的 {target['o_name']} 那条边上")
     _say(ctx, f"写进知识层：{committed} 条强证据变成关系边")
     return "ok", committed
 

@@ -260,23 +260,24 @@ def bootstrap():
 
 store = bootstrap()
 
-# ---------------- 访客自己的 key（不填就用站长配好的那把，花钱算站长的）
+# ---------------- 访客自己的 key：本站不代付模型费用，谁要用谁填
 st.session_state.setdefault("my_base", "https://api.deepseek.com")
 st.session_state.setdefault("my_model", "deepseek-chat")
-with st.sidebar.expander("用我自己的 API Key（不想花站长的钱就填这里）"):
-    st.caption("只存在你这次浏览会话里，刷新就没了；不写进代码、别人看不到。"
-               "不填就用站长那把，费用算站长的。")
+with st.sidebar.expander("① 填你自己的 API Key（必填，否则不能用）", expanded=True):
+    st.caption("这个网站不提供免费模型额度。抽文献、翻译、问图谱都要用你自己的 key，"
+               "花你自己的钱（几分钱级别）。**只存在你这次浏览会话里**，"
+               "刷新就没了，不写进代码，别人看不到。")
     st.text_input("API Key", type="password", key="my_key")
     st.text_input("接口地址", key="my_base",
                   help="DeepSeek 是 https://api.deepseek.com；豆包方舟、OpenAI 兼容都行。")
     st.text_input("模型名", key="my_model", help="DeepSeek 填 deepseek-chat；豆包填接入点 ID。")
     kc1, kc2 = st.columns(2)
-    if kc1.button("用这个 key", use_container_width=True):
+    if kc1.button("用这个 key", use_container_width=True, type="primary"):
         llm_mod.set_runtime(st.session_state.get("my_key", ""),
                             st.session_state.get("my_base", ""),
                             st.session_state.get("my_model", ""))
         st.rerun()
-    if kc2.button("改回站长的", use_container_width=True):
+    if kc2.button("清空", use_container_width=True):
         st.session_state["my_key"] = ""
         llm_mod.set_runtime("", "", "")
         st.rerun()
@@ -286,6 +287,13 @@ if st.session_state.get("my_key"):
                         st.session_state.get("my_base", ""),
                         st.session_state.get("my_model", ""))
 client = llm_mod.get_llm()
+
+# 能不能花钱调模型：填了自己的 key 才行（站长那把不会被白用）
+MODEL_OK = (not config.REQUIRE_OWN_KEY) or llm_mod.runtime_active()
+if not MODEL_OK:
+    st.sidebar.error("还没填自己的 API Key：抽取、翻译、问答都用不了，只能看已有数据。")
+else:
+    st.sidebar.success("已用你自己的 key，花费算你的（几分钱一次）。")
 
 
 def flush_store() -> None:
@@ -315,6 +323,9 @@ def zh_text(text: str) -> str:
 
 def zh_flush() -> None:
     """页面画完后，把这一页遇到但还没翻的英文一次性翻掉（一次模型调用），然后重画。"""
+    if not MODEL_OK:
+        st.session_state["zh_todo"] = []
+        return
     todo = st.session_state.get("zh_todo") or []
     if not todo or not st.session_state.get("zh_auto", True):
         st.session_state["zh_todo"] = []
@@ -937,7 +948,10 @@ if page == "文献管理":
                "已抽过的默认跳过（要重抽就勾下面那个强制）。")
     force = st.checkbox("连抽过的也重新抽一遍（会再花模型的钱；已经打的分数不变）",
                         value=False)
-    if st.button("开始流水线（一条龙跑到底，不用再点别的）", type="primary", disabled=not picked):
+    if not MODEL_OK:
+        st.warning("抽取要用你自己的 API Key（左侧展开框里填）。没填就点不动，免得花站长的钱。")
+    if st.button("开始流水线（一条龙跑到底，不用再点别的）", type="primary",
+                 disabled=(not picked) or (not MODEL_OK)):
         # 重活丢到后台线程，页面保持可点，这样才能随时按“立即停止”
         st.session_state["pipe_job"] = {
             "lines": [],
@@ -986,7 +1000,9 @@ if page == "文献管理":
         if mode != "英文原文（不翻译，不花钱）":
             missing = [c for c in cl if (c["claim_id"], c.get("quote") or "") not in zh_cache]
             if missing:
-                if st.button(f"把这篇的原文句子翻成中文（{len(missing)} 句，一次模型调用）"):
+                if not MODEL_OK:
+                    st.caption("想翻成中文：先在左侧填自己的 API Key（翻译要花你自己的钱）。")
+                elif st.button(f"把这篇的原文句子翻成中文（{len(missing)} 句，一次模型调用）"):
                     with st.spinner("正在翻译……"):
                         got, err = search.translate_lines_dbg(
                             [c.get("quote") or "" for c in missing])
@@ -1227,8 +1243,10 @@ if page == "文献管理":
                     else:
                         parts = [pre, s_head, real, s_tail, post]
                         n_chars = sum(len(x) for x in parts)
-                        if st.button(f"把这段翻成中文（约 {n_chars} 字符，一次模型调用）",
-                                     key="pzb_" + c["claim_id"]):
+                        if not MODEL_OK:
+                            st.caption("想翻成中文：先在左侧填自己的 API Key（翻译要花你自己的钱）。")
+                        elif st.button(f"把这段翻成中文（约 {n_chars} 字符，一次模型调用）",
+                                       key="pzb_" + c["claim_id"]):
                             with st.spinner("正在翻译，等十几秒……"):
                                 got, err = search.translate_passage_dbg(parts)
                             if err:
@@ -1547,7 +1565,9 @@ elif page == "问图谱":
                     st.caption("这次回答用到的图谱部分（点节点能看它连到谁）：")
                     st_html(graph_view.render_html(sub, height=360), height=380, scrolling=False)
 
-    q = st.chat_input("问一句：霸王岭最要紧的威胁是什么？")
+    if not MODEL_OK:
+        st.warning("问答要调模型：先在左侧填你自己的 API Key，否则问不了。")
+    q = st.chat_input("问一句：霸王岭最要紧的威胁是什么？", disabled=not MODEL_OK)
     if q:
         with st.spinner("正在查图谱、组织回答……"):
             hist.append({"q": q, "r": ask.answer(store, q, client)})
@@ -1564,7 +1584,7 @@ elif page == "决策报告":
                    "隔离度3.4公里，榕属每公顷2.6株，有4群长臂猿，离公路600米，"
                    "干扰指数0.8，年降雨2400毫米。缺哪项它会告诉你，补上就行。")
         nl_text = st.text_area("把监测情况写成一段话", height=110, key="nl_text")
-        if st.button("识别这段话里的数字（调一次模型）"):
+        if st.button("识别这段话里的数字（调一次模型）", disabled=not MODEL_OK):
             if nl_text.strip():
                 row, notes, method = survey_nl.parse_free_text(nl_text)
                 st.session_state["nl_row"] = row
@@ -1636,7 +1656,7 @@ elif page == "决策报告":
             st.markdown("**专家方案复核（可不填）**：把现成方案放进来，让判据说一句该不该做。")
             proposed = st.multiselect("拟实施措施", list(traps.MEASURE_PRECONDITION.keys()), default=[])
 
-            if st.button("生成决策报告", type="primary"):
+            if st.button("生成决策报告", type="primary", disabled=not MODEL_OK):
                 store.add_survey(chosen)
                 run_id = pipeline.new_run_id()
                 rpt = report.assemble(store, chosen, client, run_id, proposed=proposed)

@@ -44,6 +44,10 @@ LLM_API_KEY = os.getenv("HABITAT_LLM_API_KEY", "")
 LLM_MODEL = os.getenv("HABITAT_LLM_MODEL", "gpt-4o-mini")
 LLM_TIMEOUT = int(os.getenv("HABITAT_LLM_TIMEOUT", "90"))
 LLM_TEMPERATURE = float(os.getenv("HABITAT_LLM_TEMPERATURE", "0.0"))
+# 是否必须用访客自己的 key：默认开。开着时，站长 secrets 里那把 key 谁都不许白用，
+# 谁要抽文献、翻译、问图谱，就得在侧栏填自己的 key，花自己的钱。
+# 你自己演示时若不想每次粘贴，可在云端 Secrets 里加一行 REQUIRE_OWN_KEY = "0" 临时放开。
+REQUIRE_OWN_KEY = os.getenv("HABITAT_REQUIRE_OWN_KEY", "1").strip().lower() not in ("0", "false", "no", "off")
 
 # ---------------------------------------------------------------- 判定阈值
 CONF_L1 = 0.75          # 强证据线：达到才允许物化成关系边
@@ -60,21 +64,27 @@ RETRY_TIMES = 3               # 网络类失败重试次数
 # 这里把 secrets 的值覆盖到环境变量同级，优先级高于默认值、低于已设置的环境变量。
 # 命令行 / 自动化测试里没有 Streamlit 运行时，就直接读同一个文件，免得两套口径。
 def _load_secrets() -> dict:
-    try:
-        import streamlit as _st
+    """先读仓库里的 .streamlit/secrets.toml，再用运行时 secrets 覆盖。
 
-        return dict(_st.secrets)
-    except Exception:
-        pass
+    云端后台的 Secrets 面板偶尔会因为账号绑定问题进不去，而仓库里的这个文件
+    一定能读到；两处都有时以运行时为准，不会互相打架。
+    """
+    data: dict = {}
     try:
         import tomllib
 
         p = BASE_DIR / ".streamlit" / "secrets.toml"
         if p.exists():
-            return tomllib.loads(p.read_text(encoding="utf-8"))
+            data = tomllib.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        data = {}
+    try:
+        import streamlit as _st
+
+        data = {**data, **dict(_st.secrets)}
     except Exception:
         pass
-    return {}
+    return data
 
 
 _secrets = _load_secrets()

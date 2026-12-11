@@ -185,6 +185,10 @@ def reset_usage() -> None:
 
 
 def _openai_chat(messages: list[dict], max_tokens: int = 1200) -> str:
+    # 硬闸门：要求自带 key 的时候，访客没填就一步都不许调，免得拿站长的余额埋单
+    if config.REQUIRE_OWN_KEY and not runtime_active():
+        raise RuntimeError("本站不代付模型费用：请在左侧「用我自己的 API Key」里填上你自己的 key，"
+                           "填完再点一次。")
     payload = {
         "model": _rt("model", config.LLM_MODEL),
         "messages": messages,

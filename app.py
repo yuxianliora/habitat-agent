@@ -14,6 +14,7 @@ from streamlit.components.v1 import html as st_html
 
 import config
 import ask
+import docget
 import eval_extraction
 import evidence_view
 import expert
@@ -341,6 +342,8 @@ if page == "文献管理":
             if not shown:
                 st.info("这批里每一条你库里都已经有了，所以一条都没显示。点「换一批」往后翻。")
             for i, it in enumerate(shown):
+                st.checkbox("勾选这条，用于下面批量抓全文", key=f"pick_{q}_{pg}_{i}",
+                            label_visibility="collapsed")
                 doi = (it.get("doi") or "").strip()
                 en = (it.get("title") or "").strip()
                 zh = (zh_map.get(i) or "").strip()
@@ -373,6 +376,69 @@ if page == "文献管理":
                     st.caption("　🟡 有正文，但出版社要钱：点题目进出版社，用学校账号或校园网下")
                 else:
                     st.caption("　🔴 只有题录（题目、年份、期刊），没有正文")
+
+            # 批量只处理你亲手勾中的那几条，一条不勾就什么都不做
+            picks = [it for i, it in enumerate(shown)
+                     if st.session_state.get(f"pick_{q}_{pg}_{i}")]
+            st.divider()
+            st.markdown(f"**批量抓全文**：当前勾选 **{len(picks)}** 条"
+                        "（只动你勾的，没勾的一条都不碰）")
+            if not picks:
+                st.caption("勾中上面某几条前面的小方框，这里就会出现按钮。抓的是「开放获取」的免费版本，"
+                           "要权限的抓不到，会列出来让你用校园网补。")
+            elif st.button(f"把勾选的 {len(picks)} 条抓全文并入库"):
+                ok_list, miss = [], []
+                prog = st.progress(0.0, text="正在逐条抓……")
+                for k, it in enumerate(picks):
+                    prog.progress(k / max(len(picks), 1),
+                                  text=f"第 {k + 1}/{len(picks)} 条：{(it.get('title') or '')[:40]}")
+                    one_doi = (it.get("doi") or "").strip()
+                    data, used, err = docget.grab_for(one_doi, it.get("pdf_url") or "")
+                    if not data:
+                        miss.append((it.get("title") or one_doi or "（无题）", err))
+                        continue
+                    fname = (one_doi or "noid").replace("/", "_") + \
+                        (".pdf" if data[:4] == b"%PDF" else ".txt")
+                    dst = config.DOC_DIR / fname
+                    dst.write_bytes(data)
+                    title_use = it.get("title") or fname
+                    if data[:4] == b"%PDF":
+                        try:
+                            ident = verify.pdf_identity(
+                                verify.read_document_text(dst), pathlib.Path(fname).stem)
+                            title_use = ident.get("title") or title_use
+                            one_doi = ident.get("doi") or one_doi
+                        except Exception:  # noqa: BLE001
+                            pass
+                    has = None
+                    if one_doi:
+                        try:
+                            has = store.find_literature(doi=one_doi, title=title_use)
+                        except Exception:  # noqa: BLE001
+                            has = None
+                    payload = {
+                        "title": title_use, "doi": one_doi, "year": it.get("year") or 0,
+                        "source": "auto_download", "verify_status": "verified",
+                        "verify_reason": f"批量抓取，来源 {(used or '')[:60]}",
+                        "path": str(dst), "file_hash": verify.file_sha256(dst),
+                    }
+                    if has:
+                        payload["doc_id"] = has["doc_id"]
+                    store.upsert_literature(payload)
+                    ok_list.append(title_use)
+                prog.progress(1.0, text="抓完了")
+                try:
+                    flush_store()
+                except Exception:  # noqa: BLE001
+                    pass
+                st.success(f"抓到并入库 {len(ok_list)} 条，没抓到 {len(miss)} 条。")
+                for t in ok_list:
+                    st.markdown(f"✅ {t[:110]}")
+                for t, e in miss:
+                    st.markdown(f"❌ {t[:85]}　{e}")
+                if miss:
+                    st.caption("没抓到的不建条目、不占库位。要它们就走「打开论文」或「用学校账号下」，"
+                               "下好拖进「二、上传我自己的 PDF」。")
 
         doaj = search.search_doaj(q, limit=max(lim, 5))
         st.markdown("**中文期刊 / 免费全文（来源：DOAJ 开放获取期刊目录 doaj.org）**")

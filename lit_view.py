@@ -90,6 +90,9 @@ def _read_text(path: str, limit: int = 20000) -> str:
 def _bucket(lit: dict) -> str:
     if _is_synthetic(lit):
         return "可疑"
+    path = lit.get("path") or ""
+    if not (path and pathlib.Path(path).exists()):
+        return "缺正文"
     status = lit.get("verify_status") or ""
     if status == "verified":
         return "真实文献"
@@ -130,7 +133,8 @@ def render(store) -> None:
 
     c1, c2 = st.columns([2, 3])
     kw = c1.text_input("按题目筛（留空看全部）", value="", key="lit_kw")
-    only = c2.radio("只看", ["全部", "真实文献", "人工上传", "待复核/没核实", "可疑"],
+    only = c2.radio("只看", ["全部", "缺正文（待下载）", "真实文献", "人工上传",
+                             "待复核/没核实", "可疑"],
                     horizontal=True, key="lit_only")
 
     if kw.strip():
@@ -138,7 +142,12 @@ def render(store) -> None:
         lits = [x for x in lits
                 if k in ((x.get("title") or "") + " " + (x.get("title_zh") or "")).lower()]
     if only != "全部":
-        lits = [x for x in lits if _bucket(x) == only]
+        key = "缺正文" if only.startswith("缺正文") else only
+        lits = [x for x in lits if _bucket(x) == key]
+    if only.startswith("缺正文"):
+        st.caption(f"**{len(lits)} 篇还缺正文**，这就是你的待办清单："
+                   "每篇点「让本站去抓免费全文」，抓不到的用「打开论文」或「用学校账号下」，"
+                   "下好拖进「二、上传我自己的 PDF」。")
 
     if not lits:
         st.info("按这个条件一篇都没筛到，把筛选放宽一点。")

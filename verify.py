@@ -172,6 +172,77 @@ def read_document_text(path: str | Path) -> str:
     return p.read_text(encoding="utf-8", errors="ignore")
 
 
+def candle_doi(text: str) -> list[str]:
+    """列出正文里所有可能的论文编号，按出现次数从多到少排。
+
+    编号后面常跟着网址里的页码（…/zoag072/8909595），要把这种尾巴削掉；
+    削完对不对，交给 Crossref 去判，不猜。
+    """
+    import re
+    from collections import Counter
+
+    hits = re.findall(r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+", text or "")
+    cleaned = []
+    for h in hits:
+        h = h.rstrip(".,;:)]}\"'")
+        h = re.sub(r"/\d{3,}$", "", h)      # 去掉 “/8909595” 这种网页页码
+        h = re.sub(r"/abstract$|/full$|/pdf$|/epdf$", "", h)
+        if len(h) >= 8:
+            cleaned.append(h)
+    return [d for d, _ in Counter(cleaned).most_common(6)]
+
+
+def pdf_identity(text: str, filename: str = "") -> dict:
+    """从 PDF 正文认出这篇是谁：标题、编号、年份、校验结论。
+
+    编号优先——有了编号，官方标题、年份都能从 Crossref 拿到，比从 PDF 里
+    猜标题准得多。所以这里的判断不看“猜的标题像不像”，只看编号在不在。
+    """
+    import re
+
+    def clean(t: str) -> str:
+        t = re.sub(r"<[^>]+>", "", t or "")       # 著录里的 <i> 标签
+        return re.sub(r"\s+", " ", t).strip()
+
+    guess = guess_title(text)
+    for doi in candle_doi(text):
+        code, meta = _http_get_json(f"{CROSSREF_WORKS}/{doi}")
+        if code == -1:
+            break
+        if code != 200 or not meta:
+            continue
+        item = meta.get("message", {}) or {}
+        titles = item.get("title") or []
+        real = clean(titles[0]) if titles else ""
+        return {"title": real or guess or filename, "doi": doi,
+                "year": _first_year(item),
+                "status": "verified",
+                "reason": "PDF 里的论文编号在 Crossref 查到，标题按官方著录取",
+                "title_sim": 100.0}
+    return {"title": guess or filename, "doi": "", "year": 0, "status": "",
+            "reason": "", "title_sim": 0.0}
+
+
+def sniff_doi(text: str) -> str:
+    """从 PDF 正文里认论文编号（DOI）。
+
+    论文编号在每页页眉页脚基本都会印一遍，所以正文里出现次数最多的那个
+    通常就是这篇文章自己的；引用的别人论文编号一般只出现一次。
+    """
+    import re
+    from collections import Counter
+
+    body = text or ""
+    hits = re.findall(r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+", body)
+    if not hits:
+        return ""
+    clean = [h.rstrip(".,;:)]}\"'").replace("\n", "") for h in hits]
+    clean = [h for h in clean if len(h) >= 8]
+    if not clean:
+        return ""
+    return Counter(clean).most_common(1)[0][0]
+
+
 def guess_title(text: str) -> str:
     """从正文头部猜标题：论文标题通常是前十几行里最长的那一行。
 

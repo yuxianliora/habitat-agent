@@ -432,7 +432,7 @@ if page == "文献管理":
     if ups:
         st.caption(f"已选 {len(ups)} 个文件。")
         if st.button("全部解析并入库", type="primary"):
-            done, duped, failed, patched = [], [], [], []
+            done, duped, failed, patched, fixed = [], [], [], [], []
             for up in ups:
                 dst = config.DOC_DIR / up.name
                 tmp = dst.with_name(f"{dst.stem}.__upload__{dst.suffix}")
@@ -447,29 +447,57 @@ if page == "文献管理":
                     tmp.unlink(missing_ok=True)
                     failed.append((up.name, result["reason"]))
                     continue
+                # 上传时自己认标题和编号：PDF 正文里有真标题、有 DOI，就别用文件名当标题
+                body_text = result.get("text") or ""
+                ident = verify.pdf_identity(body_text, pathlib.Path(up.name).stem)
+                guess = ident["title"] or verify.guess_title(body_text)
+                real_title, real_doi = ident["title"], ident["doi"]
+                real_year = ident.get("year") or 0
+                real_status, real_reason = ident["status"], ident["reason"]
+                title_use = real_title or pathlib.Path(up.name).stem
+
                 same_file = store.find_literature(file_hash=result.get("file_hash") or "")
-                if same_file:
-                    tmp.unlink(missing_ok=True)
-                    duped.append((up.name, same_file.get("title_zh") or same_file["title"]))
-                    continue
-                guess = verify.guess_title(result.get("text") or "")
-                dup = store.find_literature_fuzzy(guess) if guess else None
+                dup = same_file
+                if not dup and real_doi:
+                    try:
+                        dup = store.find_literature(doi=real_doi, title=title_use)
+                    except Exception:  # noqa: BLE001
+                        dup = None
+                if not dup and title_use:
+                    dup = store.find_literature_fuzzy(title_use)
                 if dup:
                     has_body = bool((dup.get("path") or "").strip()) and \
                         pathlib.Path(dup.get("path") or "").exists()
                     if has_body:
                         tmp.unlink(missing_ok=True)
-                        duped.append((up.name, dup.get("title_zh") or dup["title"]))
+                        # 只有文件名当标题、这次却认出了编号：顺手把名字更正过来
+                        if real_doi and not (dup.get("doi") or "").strip():
+                            store.upsert_literature({
+                                "doc_id": dup["doc_id"],
+                                "title": real_title or dup["title"],
+                                "doi": real_doi,
+                                "year": real_year or dup.get("year") or 0,
+                                "source": dup.get("source") or "user_upload",
+                                "verify_status": "verified",
+                                "verify_reason": real_reason,
+                                "path": dup.get("path") or str(dst),
+                                "file_hash": dup.get("file_hash"),
+                                "title_sim": 100.0,
+                            })
+                            fixed.append((dup["doc_id"], real_title))
+                        else:
+                            duped.append((up.name, dup.get("title_zh") or dup["title"]))
                         continue
                     # 库里只有题录、没有正文：这次上传正好把正文补上，不新建一条
                     tmp.replace(dst)
                     store.upsert_literature({
                         "doc_id": dup["doc_id"],
-                        "title": dup.get("title") or pathlib.Path(up.name).stem,
-                        "doi": dup.get("doi") or "", "year": dup.get("year") or 0,
+                        "title": dup.get("title") or title_use,
+                        "doi": dup.get("doi") or real_doi, "year": dup.get("year") or 0,
                         "source": dup.get("source") or "user_upload",
-                        "verify_status": dup.get("verify_status") or result["status"],
-                        "verify_reason": result.get("reason") or dup.get("verify_reason"),
+                        "verify_status": dup.get("verify_status") or real_status or result["status"],
+                        "verify_reason": (real_reason or result.get("reason")
+                                          or dup.get("verify_reason")),
                         "path": str(dst), "file_hash": result.get("file_hash"),
                         "title_sim": dup.get("title_sim") or 0,
                     })
@@ -484,22 +512,25 @@ if page == "文献管理":
                     continue
                 tmp.replace(dst)
                 doc_id = store.upsert_literature({
-                    "title": pathlib.Path(up.name).stem,
-                    "doi": "", "year": 0, "source": "user_upload",
-                    "verify_status": result["status"],
-                    "verify_reason": result["reason"],
+                    "title": title_use,
+                    "doi": real_doi, "year": real_year, "source": "user_upload",
+                    "verify_status": real_status or result["status"],
+                    "verify_reason": real_reason or result["reason"],
                     "path": str(dst), "file_hash": result.get("file_hash"),
                 })
-                done.append((up.name, doc_id, result.get("char_count")))
-            if done or patched:
+                done.append((up.name, doc_id, result.get("char_count"), title_use))
+            if done or patched or fixed:
                 try:
                     flush_store()
                 except Exception:  # noqa: BLE001
                     pass
             st.success(f"新入库 {len(done)} 篇，给已有题录补上正文 {len(patched)} 篇，"
                        f"已有的跳过 {len(duped)} 篇，失败 {len(failed)} 篇。")
-            for name, doc_id, n in done:
-                st.markdown(f"✅ **{name}**　正文 {n} 字符　编号 {doc_id}")
+            for name, doc_id, n, t in done:
+                st.markdown(f"✅ **{t}**　正文 {n} 字符　编号 {doc_id}")
+                st.caption(f"　文件：{name}")
+            for _doc_id, _t in fixed:
+                st.markdown(f"✏️ 已按 PDF 里的论文编号更正标题：**{_t}**")
             for name, title, n in patched:
                 st.markdown(f"🩹 **{name}**　《{title}》原来只有题录，现在补上正文 {n} 字符")
             for name, title in duped:
@@ -1028,3 +1059,5 @@ else:
         "- 第二道：关系可信度。引文必须能在原文逐字定位，再按弱化词与章节做置信度分级；\n"
         "- 第三道：输出可靠性。证据关、适宜性关、事实关三关全过才算正式措施；\n"
         "- 判据层：认知陷阱筛查，拦住\"本来不差却花钱\"的方案。")
+
+

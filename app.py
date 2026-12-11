@@ -836,7 +836,7 @@ if page == "文献管理":
                             key="pick_docs")
     st.caption(f"已勾 {len(picked)} 篇。勾中的、还没抽过的才会真的调模型；"
                "已抽过的默认跳过（要重抽就勾下面那个强制）。")
-    force = st.checkbox("强制重新抽取已抽过的文献（会重新消耗模型调用；证据编号不变、已打的分数保留）",
+    force = st.checkbox("连抽过的也重新抽一遍（会再花模型的钱；已经打的分数不变）",
                         value=False)
     if st.button("开始流水线（一条龙跑到底，不用再点别的）", type="primary", disabled=not picked):
         # 重活丢到后台线程，页面保持可点，这样才能随时按“立即停止”
@@ -914,7 +914,8 @@ if page == "文献管理":
 
         def _lv(c: dict) -> str:
             lv = c.get("evidence_level") or "-"
-            return {"L1": "L1 强", "L2": "L2 中", "reject": "太弱"}.get(lv, lv)
+            return {"L1": "很靠得住", "L2": "说得含糊",
+                    "reject": "用不了"}.get(lv, lv)
 
         def _q(c: dict, n: int = 80) -> str:
             en = (c.get("quote") or "").replace("\n", " ")
@@ -938,18 +939,18 @@ if page == "文献管理":
             why = (c.get("reject_reason") or "").strip()
             lv = c.get("evidence_level")
             if stt == "expert_approved":
-                return why or "已确认：L1 强证据，已经写成关系边"
+                return why or "已确认：原话一字不差，已经画成图谱里的关系"
             if stt == "expert_rejected":
                 if why:
                     return why
-                return "作废：证据强度不够（引文对不上原文，或没有明确说出这个关系）"
+                return "作废：原文里找不着这句话，或者它根本没把关系说清楚"
             if stt == "conflict":
-                return why or "说法打架：同一个主语、同一个关系出现了不同宾语，等你裁决"
+                return why or "说法打架：同一件事，两篇文章说的是两个结果，等你裁决"
             if why:
                 return why
             if lv == "L2":
-                return "待确认：L2 中等证据，流水线不替下结论，等人工点头"
-            return "待确认：流水线抽出来还没人确认过"
+                return "待确认：原话能找到，但话说得含糊，机器不敢替你定"
+            return "待确认：机器抽出来的，还没人看过"
 
         cnt = {}
         for c in cl:
@@ -957,10 +958,13 @@ if page == "文献管理":
                 cnt.get(ST_ZH.get(c["review_status"], c["review_status"]), 0) + 1
         st.caption("这篇一共 " + str(len(cl)) + " 条证据：" +
                    "、".join(f"{k} {v} 条" for k, v in cnt.items()))
+        st.caption("「靠不靠得住」怎么分：**很靠得住**＝书上原话一字不差能对上，而且明说了这个关系；"
+                   "**说得含糊**＝原话能对上，但话说得绕、得人来判断；"
+                   "**用不了**＝原话在书上找不到，或者主语宾语乱，直接扔。")
         st.dataframe(
             [{"序号": i, "状态": ST_ZH.get(c["review_status"], c["review_status"]),
-              "等级": _lv(c),
-              "分数": round(float(c.get("confidence") or 0), 2),
+              "靠不靠得住": _lv(c),
+              "机器把握": round(float(c.get("confidence") or 0), 2),
               "主语": c["s_name"], "关系": _rel(c), "宾语": c["o_name"],
               "页": c.get("page") or "-", "章节": _sec(c),
               "为什么是这个状态": _why(c),
@@ -1185,8 +1189,9 @@ if page == "文献管理":
 # ================================================================== 第二页
 elif page == "图谱审核":
     st.header("证据审核与说法矛盾裁决")
-    st.caption("确认 = 这条证据被人工认可；作废 = 永久排除并留痕。"
-               "只有 L1 强证据会物化成关系边，确认一条 L2 证据不会把它抬成结论。")
+    st.caption("确认 = 这条我认；作废 = 这条是假的，永久丢掉并留记录。"
+               "只有「很靠得住」的证据会自动画进图谱；"
+               "「说得含糊」的，就算你点了确认，也不会被当成定论。")
 
     with st.expander("说法矛盾太多？先按地点层级重判一次（不会改动原文和证据等级）"):
         st.caption(
@@ -1551,22 +1556,32 @@ elif page == "决策报告":
 # ================================================================== 第四页
 else:
     st.header("评测自检")
-    st.caption("论文里要写清楚系统到底准不准。这一页的数字可以直接放进'系统测试'章节。")
+    st.caption("这一页是给系统自己出的考卷：它抄书抄得准不准、会不会乱花钱。"
+               "数字可以直接写进论文的「系统测试」一节，两个按钮都不花钱。")
 
-    st.subheader("一、抽取质量（对人工标注基准集）")
+    st.subheader("一、抽取质量（对人工标注标准答案）")
+    st.caption("就跟你做完题对答案一样：库里存着 12 道题的正确答案（每道都写了出处原句），点一下按钮让它自己交卷。")
     if st.button("运行评测", type="primary"):
         with st.spinner("正在比对……"):
             m = eval_extraction.evaluate(store=store, verbose=False)
         c1, c2, c3, c4 = st.columns(4)
-        c1.metric("准确率", f"{m['precision']:.3f}")
-        c2.metric("召回率", f"{m['recall']:.3f}")
-        c3.metric("F1", f"{m['f1']:.3f}")
-        c4.metric("引文可定位率", f"{m['quote_rate'] * 100:.1f}%")
-        st.markdown(f"命中 {m['tp']}　错抽 {m['fp']}　漏抽 {m['fn']}　反例正确排除 {m['tn']}")
-        st.caption("基准集：data/gold_triples.csv，每行都写明依据原文句子，任何人可重算")
+        c1.metric("抽对的比例", f"{m['precision']:.3f}")
+        c2.metric("该抽的抽到了", f"{m['recall']:.3f}")
+        c3.metric("综合分", f"{m['f1']:.3f}")
+        c4.metric("原话真能找到", f"{m['quote_rate'] * 100:.1f}%")
+        st.markdown(f"答对 {m['tp']} 道　多抽 {m['fp']} 道　漏抽 {m['fn']} 道　"
+                    f"该丢的丢对了 {m['tn']} 道")
+        st.caption("四个数怎么读：**抽对的比例**＝它交上来的答案里多少是对的；"
+                   "**该抽的抽到了**＝标准答案里的它捞回来多少（严格对三个词都一致才算，所以容易偏低）；"
+                   "**综合分**＝上面两项一起算的一个总成绩，两项都高才高；"
+                   "**原话真能找到**＝它说「书上写着」的那些话，有多少真的能在原文里逐字搜到，"
+                   "这个数是底线，低了就说明它在编。")
+        st.caption("标准答案放在 data/gold_triples.csv，每行都写了出处原句，谁都能拿原文重算一遍。")
 
     st.divider()
-    st.subheader("二、判据自检（合成数据，不花模型费用）")
+    st.subheader("二、会不会乱花钱（用两条假数据考它，不花模型费用）")
+    st.caption("造两块“假林子”喂给它，看它拦不拦：一块各项指标都很好，却有人安排了工程；"
+               "一块只差一点点（郁闭度 58，及格线 60），该先复测而不是直接动工。")
     if st.button("跑判据用例"):
         s_ok = {"patch_id": "T-OK", "canopy_cover_pct": 88.0, "fig_density_per_ha": 6.5,
                 "patch_isolation_km": 1.0, "human_disturbance_index": 0.2,
@@ -1587,12 +1602,12 @@ else:
             st.warning(f"{a['code']} {a['title']}｜{a['evidence']}")
 
     st.divider()
-    st.subheader("三、本体与三道校验说明")
+    st.subheader("三、这套系统一共设了几道关卡")
     st.markdown(
-        "- 第一道：文献真伪。Crossref 与 OpenAlex 双源比对，判为编造的不入库；\n"
-        "- 第二道：关系可信度。引文必须能在原文逐字定位，再按弱化词与章节做置信度分级；\n"
-        "- 第三道：输出可靠性。证据关、适宜性关、事实关三关全过才算正式措施；\n"
-        "- 判据层：认知陷阱筛查，拦住\"本来不差却花钱\"的方案。")
+        "- 第一关：这篇论文是真的吗——Crossref 和 OpenAlex 两个网站都查得到才收，查不到当编造丢掉；\n"
+        "- 第二关：它抄的那句话在原文里吗——逐字到原文里搜，搜不到就不算数，再按话说得实不实分级；\n"
+        "- 第三关：这个措施能不能上——证据够不够、这块地适不适合、事实对不对，三样都过才写成正式建议；\n"
+        "- 最后一层：该不该花钱——就是你上面点的那个「会不会乱花钱」检查。")
 
 
 

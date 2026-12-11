@@ -1861,6 +1861,13 @@ else:
                "两边都抽到的才叫稳；只有一边抽到的，就是最该人工看原文的地方。要花第二个模型的钱。")
     if not CROSS_OK:
         st.info("先在左侧「② 第二个模型（可选，用来交叉验证）」里填它的 key，这个按钮才能用。")
+    _m1b = (llm_mod._rt("model", config.LLM_MODEL), llm_mod._rt("base", config.LLM_BASE_URL))
+    _m2b = (llm_mod._rt2("model"), llm_mod._rt2("base"))
+    SAME_MODEL = bool(_m2b[0]) and _m1b[0] == _m2b[0] and _m1b[1].rstrip("/") == _m2b[1].rstrip("/")
+    if CROSS_OK and SAME_MODEL:
+        st.warning("你现在两边填的是**同一个模型、同一个接口**。这样跑出来的只能证明"
+                   "「它自己重来一遍还这么抽」，证明不了抽得对：分歧会很少，一致率会虚高。"
+                   "想真检验，换一家（比如主模型 DeepSeek、第二个用豆包），或者用下面的「人工裁定」配标准答案。")
     _cds = [x for x in store.list_literature()
             if x.get("verify_status") in ("verified", "user_uploaded") and x.get("path")]
     if _cds:
@@ -1880,13 +1887,17 @@ else:
         _r = st.session_state.get("cross_r")
         if _r:
             m1, m2, m3, m4 = st.columns(4)
-            m1.metric("两边一致率", f"{_r['agree_rate'] * 100:.0f}%")
+            m1.metric("自己跟自己重来的重复率" if SAME_MODEL else "两边一致率",
+                      f"{_r['agree_rate'] * 100:.0f}%")
             m2.metric("两边都抽到", len(_r["both"]))
             m3.metric("只有主模型抽到", len(_r["only_main"]))
             m4.metric("只有第二个模型抽到", len(_r["only_second"]))
             st.caption(f"这次重抽了 {_r['n_chunks']} 块（全篇共 {_r['n_chunk_total']} 块）。"
                        "一致率高说明两个模型看法接近，不代表都对；只有一边抽到的那些，"
-                       "才是你该亲手翻原文核实的地方。")
+                       "才是你该亲手翻原文核实的地方。"
+                       + ("（注意：这次两边是同一个模型，主模型那边还是库里以前抽的旧结果，"
+                          "所以这里的分歧只反映随机波动和批次差异，不是两个模型的不同判断。）"
+                          if SAME_MODEL else ""))
             if _r["errs"]:
                 st.error("第二个模型报错：" + _r["errs"][0])
             _tab = ([{"哪边抽到的": "只有主模型", "主语": s,

@@ -263,6 +263,22 @@ def render(store) -> None:
                 else:
                     st.error(text)
 
+            # 机器下不了的，给两条人工通道：PMC 免费全文页、学校图书馆门户
+            if not file_ok:
+                q = doi or lit.get("title") or ""
+                j1, j2 = st.columns(2)
+                j1.link_button(
+                    "🔗 去 PMC 找免费全文 ↗",
+                    "https://pmc.ncbi.nlm.nih.gov/?term=" + urllib.parse.quote(q),
+                    use_container_width=True, key=f"pmc_{doc_id}",
+                    help="PMC 是美国国立医学图书馆的免费全文库，不要学校权限。"
+                         "打开后点文章题目，页面右上角有 PDF 按钮，人点一次就能下。")
+                j2.link_button(
+                    "🏫 用学校账号下 ↗", "https://lib.hainanu.edu.cn",
+                    use_container_width=True, key=f"lib_{doc_id}",
+                    help="进海南大学图书馆资源门户，用校园网或 CARSI 登录后，"
+                         "Wiley、知网、万方、维普都能直接下，不受限。")
+
             _stage = st.session_state.get(f"del_stage_{doc_id}", 0)
             if _stage == 0:
                 if st.button("🗑 删除这篇（连正文、证据一起删）", key=f"del_{doc_id}"):

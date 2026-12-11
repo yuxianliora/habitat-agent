@@ -48,14 +48,33 @@ def _deleter(store):
     """找出真正能删文献的那个函数。
 
     云端存储外面包了一层「写完整库备份到云端」的壳，壳如果没把删除方法转出来，
-    就直接钻进壳里面那层去拿——不然页面会误以为删不了。
+    就直接钻进壳里面那层去拿；两层都没有，就用 lit_delete 自己连库删。
     """
     fn = getattr(store, "delete_literature", None)
     if callable(fn):
         return fn
     inner = getattr(store, "_inner", None)
     fn = getattr(inner, "delete_literature", None)
-    return fn if callable(fn) else None
+    if callable(fn):
+        return fn
+    import lit_delete
+    return lambda doc_id, remove_file=False: lit_delete.delete(store, doc_id, remove_file)
+
+
+def _save_back(store) -> None:
+    """删完把整库状态存回云端，否则一重启这篇又回来了。"""
+    flush = getattr(store, "flush_now", None)
+    if callable(flush):
+        try:
+            flush()
+            return
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        import graph_snapshot
+        graph_snapshot.push()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _read_text(path: str, limit: int = 20000) -> str:
@@ -177,34 +196,25 @@ def render(store) -> None:
                     st.warning("这是演示用合成文本，留着会当证据用，建议删掉。")
                 st.caption("删掉之后：它的正文、证据一起作废，关系边按剩下的证据重建。这一步不可撤销。")
                 do_delete = _deleter(store)
-                if do_delete is None:
-                    st.info("这台服务器上的数据库版本还不支持在本页删除，这篇先留着。"
-                            "要在页面上删，得让管理员把后端换成文件库。")
-                    import sys as _sys
-                    _inner = getattr(store, "_inner", None)
-                    st.caption(f"诊断：外层 {type(store).__name__}｜内层 {type(_inner).__name__}｜"
-                               f"graph 模块 {getattr(_sys.modules.get('graph'), '__file__', '无')}")
-                else:
-                    rm_file = st.checkbox("连 data/docs 里的文件一起删", value=True,
-                                          key=f"rmfile_{doc_id}")
-                    if st.button("确认删除", key=f"del_{doc_id}", type="primary"):
-                        res = do_delete(doc_id, remove_file=rm_file)
-                        if res.get("ok"):
-                            try:
-                                n_edge = pipeline.rebuild_edges(store)
-                            except Exception:  # noqa: BLE001
-                                n_edge = -1
-                            if hasattr(store, "flush_now"):
-                                store.flush_now()
-                            st.session_state["lit_msg"] = (
-                                f"已删除《{res.get('title') or doc_id}》，连带清掉 "
-                                f"{res.get('claims', 0)} 条证据、{res.get('chunks', 0)} 个切块；"
-                                + (f"关系边重建后剩 {n_edge} 条。" if n_edge >= 0
-                                   else "关系边没重建成功。")
-                            )
-                        else:
-                            st.session_state["lit_msg"] = f"没删成：{res.get('reason')}"
-                        st.rerun()
+                rm_file = st.checkbox("连 data/docs 里的文件一起删", value=True,
+                                      key=f"rmfile_{doc_id}")
+                if st.button("确认删除", key=f"del_{doc_id}", type="primary"):
+                    res = do_delete(doc_id, remove_file=rm_file)
+                    if res.get("ok"):
+                        try:
+                            n_edge = pipeline.rebuild_edges(store)
+                        except Exception:  # noqa: BLE001
+                            n_edge = -1
+                        _save_back(store)
+                        st.session_state["lit_msg"] = (
+                            f"已删除《{res.get('title') or doc_id}》，连带清掉 "
+                            f"{res.get('claims', 0)} 条证据、{res.get('chunks', 0)} 个切块；"
+                            + (f"关系边重建后剩 {n_edge} 条。" if n_edge >= 0
+                               else "关系边没重建成功。")
+                        )
+                    else:
+                        st.session_state["lit_msg"] = f"没删成：{res.get('reason') or res.get('msg')}"
+                    st.rerun()
 
             if st.session_state.get(f"open_{doc_id}") and file_ok:
                 if is_pdf:

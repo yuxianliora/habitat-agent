@@ -57,26 +57,83 @@ def fetch_pdf(url: str, timeout: int = 45) -> tuple[bytes | None, str]:
     return data, ""
 
 
+def _all_pdf_urls(doi: str, email: str = "openaccess@hainanu.edu.cn") -> list[str]:
+    """问 Unpaywall 要全部免费位置，按可靠度排好。
+
+    best_oa_location 只给一个，有时候正好是空的（比如 PMC 只有仓库版、
+    没有直接 PDF 链接），所以把 oa_locations 全过一遍，宁多试几个。
+    """
+    url = f"https://api.unpaywall.org/v2/{urllib.parse.quote(doi)}?email={email}"
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = __import__("json").loads(r.read().decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return []
+
+    out: list[str] = []
+    locs = list(data.get("oa_locations") or [])
+    best = data.get("best_oa_location")
+    if best:
+        locs.insert(0, best)
+    for loc in locs:
+        for key in ("url_for_pdf", "url"):
+            u = (loc or {}).get(key) or ""
+            if not u:
+                continue
+            # 期刊主页只有预览，别拿它当 PDF 试
+            if key == "url" and not u.lower().endswith(".pdf"):
+                continue
+            if u not in out:
+                out.append(u)
+    return out
+
+
+def _resolve_pmc_dir(url: str) -> str:
+    """PMC 的 /articles/PMCxxxx/pdf/ 是个目录页，里面才是真正的 .pdf。"""
+    if "/pmc" not in url.lower() or not url.rstrip("/").endswith("/pdf"):
+        return ""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            html = r.read(400000).decode("utf-8", "ignore")
+    except Exception:  # noqa: BLE001
+        return ""
+    import re
+    m = re.search(r'href="([^"]+\.pdf)"', html)
+    if not m:
+        return ""
+    u = m.group(1)
+    if u.startswith("http"):
+        return u
+    base = urllib.parse.urlsplit(url)
+    return f"{base.scheme}://{base.netloc}" + (u if u.startswith("/") else "/" + u)
+
+
 def grab_for(doi: str, fallback_url: str = "") -> tuple[bytes | None, str, str]:
     """按论文编号找合法的免费版本并取回来。
 
     返回 (字节, 实际用的网址, 失败原因)。没有免费版本时明确说出来，
     而不是让人以为是网络问题。
     """
-    import search
-
     doi = (doi or "").strip()
+    last = "库里没记论文编号，找不到确定的免费版本"
     if doi:
-        info = search.unpaywall(doi)
-        if info.get("pdf"):
-            data, err = fetch_pdf(info["pdf"])
+        urls = _all_pdf_urls(doi)
+        # 有些出版社只给 /doi/pdf/<编号> 这种规范写法，补一个兜底
+        urls.append(f"https://doi.org/{doi}")
+        last = "这篇出版社没开放免费版本"
+        for u in urls:
+            target = _resolve_pmc_dir(u) or u
+            if target != u:
+                u = target
+            if not u.lower().endswith(".pdf") and "/pdf" not in u.lower() \
+                    and not u.startswith("https://doi.org/"):
+                continue
+            data, err = fetch_pdf(u)
             if data:
-                return data, info["pdf"], ""
+                return data, u, ""
             last = err
-        else:
-            last = "这篇出版社没开放免费版本"
-    else:
-        last = "库里没记论文编号，只能按标题去找，找不到确定的免费版本"
 
     if fallback_url:
         data, err = fetch_pdf(fallback_url)

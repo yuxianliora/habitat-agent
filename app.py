@@ -20,6 +20,7 @@ import graph
 import graph_snapshot
 import graph_view
 import llm as llm_mod
+import lit_view
 import ontology
 import pipeline
 import report
@@ -366,16 +367,8 @@ if page == "文献管理":
                 if not errs:
                     st.caption("没有报错但也没结果，再点一次试试。")
         c2.caption("这些是早先入库的文献，还没有中文标题。点一下补上，每 8 篇调 1 次模型。")
-    for lit in lits:
-        badge = {"verified": "已核实", "user_uploaded": "人工上传",
-                 "suspicious": "待复核", "hallucinated": "判为编造",
-                 "network_failed": "网络失败", "pending": "未校验"}.get(
-            lit["verify_status"], lit["verify_status"])
-        mark = "有正文" if lit.get("path") else "仅题录"
-        zh = lit.get("title_zh") or ""
-        head = f"**{zh}**　{lit['title']}" if zh else f"**{lit['title']}**"
-        st.markdown(f"- {head}（{badge}·{mark}）　编号 `{lit['doc_id']}`　"
-                    f"{lit.get('verify_reason') or ''}")
+    # 一篇一张卡片：能打开论文、能看原文、能删（以前这里只有一行行文字，点不开也删不掉）
+    lit_view.render(store)
 
     st.divider()
     st.subheader("五、运行抽取流水线")

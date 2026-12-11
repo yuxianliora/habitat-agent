@@ -189,6 +189,41 @@ class SQLiteStore:
             return [dict(r) for r in c.execute(
                 "SELECT * FROM chunk WHERE doc_id=? ORDER BY seq", (doc_id,)).fetchall()]
 
+    def delete_literature(self, doc_id: str, remove_file: bool = False) -> dict:
+        """把一篇文献连同它的切块、证据一起删掉，返回删了多少东西给界面提示。
+
+        实体表不在这里动：同一个实体可能还有别的文献在用，删完由
+        「按当前证据重建关系边」统一收口，免得把还在用的点删成孤儿。
+        """
+        import os
+
+        with self._conn() as c:
+            row = c.execute(_LIT_SELECT + " WHERE l.doc_id=?", (doc_id,)).fetchone()
+            if not row:
+                return {"ok": False, "reason": "库里没有这条"}
+            path = row["path"] or ""
+            n_claim = c.execute("SELECT COUNT(*) FROM claim WHERE doc_id=?",
+                                (doc_id,)).fetchone()[0]
+            n_chunk = c.execute("SELECT COUNT(*) FROM chunk WHERE doc_id=?",
+                                (doc_id,)).fetchone()[0]
+            c.execute("DELETE FROM claim WHERE doc_id=?", (doc_id,))
+            c.execute("DELETE FROM chunk WHERE doc_id=?", (doc_id,))
+            c.execute("DELETE FROM literature_title_zh WHERE doc_id=?", (doc_id,))
+            c.execute("DELETE FROM literature WHERE doc_id=?", (doc_id,))
+
+        if remove_file and path:
+            # 只删 data/docs 里那份副本。sample_doc.txt 这类模板文件在 data/ 下，
+            # 绝不能被"删文献"顺手删掉——删了演示数据就再也灌不回来了。
+            try:
+                if os.path.dirname(os.path.abspath(path)) == \
+                        os.path.dirname(os.path.abspath(str(config.DOC_DIR / "x"))):
+                    os.remove(path)
+            except OSError:
+                pass      # 文件本来就不在，或者被占用：不拦着删库
+
+        return {"ok": True, "doc_id": doc_id, "claims": n_claim, "chunks": n_chunk,
+                "title": row["title"], "path": path}
+
     # ---------------------------------------------------------- 证据层
     def add_claim(self, claim: dict) -> str:
         claim_id = claim.get("claim_id") or _norm(

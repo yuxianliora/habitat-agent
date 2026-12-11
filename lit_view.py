@@ -1,0 +1,203 @@
+"""文献库页面：一篇一行，能点开看论文、能点开看原文、能删掉。
+
+写这一页之前，文献列表只是一行行文字，点不开也删不掉。这里补上三件事：
+1. 每篇都有一个「打开论文」按钮，点了直接到出版社页面——证明它确实存在。
+   有 DOI（论文编号）就按编号直达，没有就用标题去百度学术搜。
+2. 人工上传的 PDF / 正文，点「看原文」当场就能翻，不用去文件夹里找。
+3. 每篇都能删，删完连带它的证据一起清掉，再按剩下的证据重建关系边。
+
+界面上统一把 DOI 叫「论文编号」，因为"数字对象标识符"这种说法没人看得懂。
+"""
+from __future__ import annotations
+
+import pathlib
+import urllib.parse
+
+import streamlit as st
+
+import pipeline
+
+# 状态 → 徽章（全中文，不用 pending / suspicious 这类英文）
+BADGE = {
+    "verified": ("真实文献·已核实", "✅"),
+    "user_uploaded": ("人工上传", "📄"),
+    "suspicious": ("待复核", "⚠️"),
+    "hallucinated": ("判为编造", "❌"),
+    "network_failed": ("当时没连上数据库，没核成", "❔"),
+    "pending": ("还没校验", "❔"),
+}
+
+# 标题里带这些词的，一律当演示合成文本：不能当证据，图谱里也不该有它的边
+SYNTHETIC_WORDS = ("合成文本", "演示合成", "示例文本", "synthetic", "虚构")
+
+
+def _is_synthetic(lit: dict) -> bool:
+    title = lit.get("title") or ""
+    return any(w in title for w in SYNTHETIC_WORDS)
+
+
+def _paper_url(lit: dict) -> str:
+    """有编号按编号直达，没编号用标题去百度学术搜。"""
+    doi = (lit.get("doi") or "").strip()
+    if doi:
+        return "https://doi.org/" + doi
+    return "https://xueshu.baidu.com/s?wd=" + urllib.parse.quote(lit.get("title") or "")
+
+
+def _read_text(path: str, limit: int = 20000) -> str:
+    try:
+        return pathlib.Path(path).read_text(encoding="utf-8", errors="ignore")[:limit]
+    except OSError:
+        return ""
+
+
+def _bucket(lit: dict) -> str:
+    if _is_synthetic(lit):
+        return "可疑"
+    status = lit.get("verify_status") or ""
+    if status == "verified":
+        return "真实文献"
+    if status == "user_uploaded":
+        return "人工上传"
+    if status in ("suspicious", "pending", "network_failed"):
+        return "待复核/没核实"
+    return "可疑"
+
+
+def _claim_counts(store, doc_id: str) -> tuple[int, int]:
+    """返回（证据条数，其中强证据条数）。查不到就当 0。"""
+    try:
+        claims = store.list_claims(doc_id=doc_id)
+    except Exception:  # noqa: BLE001
+        return 0, 0
+    strong = [c for c in claims if (c.get("evidence_level") or "") == "L1"]
+    return len(claims), len(strong)
+
+
+def render(store) -> None:
+    lits = store.list_literature()
+    if not lits:
+        st.info("库里还没有文献。上面检索或上传之后，这里会一篇一行列出来。")
+        return
+
+    msg = st.session_state.pop("lit_msg", "")
+    if msg:
+        st.success(msg)
+
+    total = len(lits)
+    n_real = sum(1 for x in lits if _bucket(x) == "真实文献")
+    n_up = sum(1 for x in lits if _bucket(x) == "人工上传")
+    n_bad = sum(1 for x in lits if _bucket(x) == "可疑")
+    st.markdown(f"**库里共 {total} 篇**：真实文献 {n_real} 篇　人工上传 {n_up} 篇　"
+                f"可疑或待复核 {total - n_real - n_up} 篇" +
+                (f"（其中演示合成 {n_bad} 篇，建议删掉）" if n_bad else ""))
+
+    c1, c2 = st.columns([2, 3])
+    kw = c1.text_input("按题目筛（留空看全部）", value="", key="lit_kw")
+    only = c2.radio("只看", ["全部", "真实文献", "人工上传", "待复核/没核实", "可疑"],
+                    horizontal=True, key="lit_only")
+
+    if kw.strip():
+        k = kw.strip().lower()
+        lits = [x for x in lits
+                if k in ((x.get("title") or "") + " " + (x.get("title_zh") or "")).lower()]
+    if only != "全部":
+        lits = [x for x in lits if _bucket(x) == only]
+
+    if not lits:
+        st.info("按这个条件一篇都没筛到，把筛选放宽一点。")
+        return
+
+    st.caption("每篇下面三个按钮：**打开论文**（当场证明这篇是真的）、**看原文**（PDF 直接在页面里翻）、"
+               "**删除**（连同它的证据一起作废）。")
+
+    for lit in lits:
+        doc_id = lit["doc_id"]
+        zh = (lit.get("title_zh") or "").strip()
+        en = (lit.get("title") or "").strip()
+        doi = (lit.get("doi") or "").strip()
+        synthetic = _is_synthetic(lit)
+        label, icon = BADGE.get(lit.get("verify_status") or "", ("状态未知", "•"))
+        if synthetic:
+            label, icon = "演示合成文本·不能当证据", "🚫"
+
+        path = lit.get("path") or ""
+        file_ok = bool(path) and pathlib.Path(path).exists()
+        is_pdf = file_ok and path.lower().endswith(".pdf")
+        n_claim, n_strong = _claim_counts(store, doc_id)
+
+        with st.container(border=True):
+            st.markdown(f"#### {icon} {zh or en}")
+            if zh and en:
+                st.caption(en)
+
+            bits = [label]
+            if lit.get("year"):
+                bits.append(f"{lit['year']} 年")
+            bits.append(f"证据 {n_claim} 条（强证据 {n_strong} 条）" if n_claim
+                        else "还没抽过证据，对图谱没贡献")
+            bits.append("有全文" if file_ok else "只有题录，没有正文")
+            st.caption("　·　".join(bits))
+
+            if doi:
+                st.caption(f"论文编号：`{doi}`")
+            else:
+                st.caption("论文编号：库里没记，用标题去百度学术搜")
+            reason = (lit.get("verify_reason") or "").strip()
+            if reason:
+                st.caption(f"当时怎么判的：{reason}")
+
+            b1, b2, b3 = st.columns([1, 1, 1])
+            b1.link_button("打开论文 ↗", _paper_url(lit), use_container_width=True,
+                           key=f"open_url_{doc_id}")
+            if file_ok:
+                b2.button(("看原文 PDF" if is_pdf else "看正文原文"), key=f"show_{doc_id}",
+                          use_container_width=True, on_click=_toggle, args=(doc_id,))
+            else:
+                b2.button("没有全文", disabled=True, use_container_width=True,
+                          key=f"nofull_{doc_id}",
+                          help="这篇只登记了题录。点「打开论文」去下载 PDF，再走上面的上传通道。")
+
+            with st.expander("删除这一篇"):
+                if synthetic:
+                    st.warning("这是演示用合成文本，留着会当证据用，建议删掉。")
+                st.caption("删掉之后：它的正文、证据一起作废，关系边按剩下的证据重建。这一步不可撤销。")
+                if not hasattr(store, "delete_literature"):
+                    st.info("现在连的是图数据库后端，页面删除还没接上去。切回文件库"
+                            "（环境变量 HABITAT_GRAPH_BACKEND=sqlite）就能在这儿删。")
+                else:
+                    rm_file = st.checkbox("连 data/docs 里的文件一起删", value=True,
+                                          key=f"rmfile_{doc_id}")
+                    if st.button("确认删除", key=f"del_{doc_id}", type="primary"):
+                        res = store.delete_literature(doc_id, remove_file=rm_file)
+                        if res.get("ok"):
+                            try:
+                                n_edge = pipeline.rebuild_edges(store)
+                            except Exception:  # noqa: BLE001
+                                n_edge = -1
+                            if hasattr(store, "flush_now"):
+                                store.flush_now()
+                            st.session_state["lit_msg"] = (
+                                f"已删除《{res.get('title') or doc_id}》，连带清掉 "
+                                f"{res.get('claims', 0)} 条证据、{res.get('chunks', 0)} 个切块；"
+                                + (f"关系边重建后剩 {n_edge} 条。" if n_edge >= 0
+                                   else "关系边没重建成功。")
+                            )
+                        else:
+                            st.session_state["lit_msg"] = f"没删成：{res.get('reason')}"
+                        st.rerun()
+
+            if st.session_state.get(f"open_{doc_id}") and file_ok:
+                if is_pdf:
+                    try:
+                        st.pdf(path, height=620)
+                    except Exception as e:  # noqa: BLE001
+                        st.error(f"PDF 打不开（{type(e).__name__}）。文件在：{path}")
+                else:
+                    st.text_area("正文原文", _read_text(path), height=320,
+                                 disabled=True, key=f"ta_{doc_id}")
+
+
+def _toggle(doc_id: str) -> None:
+    key = f"open_{doc_id}"
+    st.session_state[key] = not st.session_state.get(key, False)

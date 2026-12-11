@@ -231,6 +231,9 @@ if page == "文献管理":
             st.info("这个主题一条都没搜到。换个词，或把起始年份调早。")
         else:
             st.markdown(f"**英文期刊 {len(items)} 篇**（来源：OpenAlex 学术库，点题目跳到出版社页面）")
+            st.caption("看颜色就知道能不能下：🟢 免费全文，点开就能下　"
+                       "🟡 有正文但出版社要钱，得用学校账号或校园网　"
+                       "🔴 只有题录，没正文，只能换路子找")
             for i, it in enumerate(items):
                 doi = (it.get("doi") or "").strip()
                 en = (it.get("title") or "").strip()
@@ -245,6 +248,15 @@ if page == "文献管理":
                 where = "　".join(x for x in [it.get("journal"), it.get("publisher")] if x)
                 st.caption(f"　{it.get('year') or '年份未知'} 年　{where or '期刊未知'}　"
                            f"被引 {it.get('cited_by') or 0} 次　编号 {doi or '无'}")
+                if it.get("is_oa") and it.get("pdf_url"):
+                    st.caption("　🟢 免费全文：点题目进去就能下 PDF，不用权限")
+                elif it.get("is_oa"):
+                    st.caption("　🟢 开放获取：点题目进出版社页面，页面上有 PDF 下载按钮")
+                elif doi:
+                    st.caption("　🟡 有正文，但出版社要钱：点题目进出版社，"
+                               "用学校账号或校园网下；下不到就点下面的中文库入口换个路子找")
+                else:
+                    st.caption("　🔴 只有题录（题目、年份、期刊），没有正文")
 
         doaj = search.search_doaj(q, limit=max(lim, 5))
         st.markdown("**中文期刊 / 免费全文（来源：DOAJ 开放获取期刊目录 doaj.org）**")

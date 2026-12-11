@@ -169,8 +169,11 @@ def render(store) -> None:
                 bits.append(f"{lit['year']} 年")
             bits.append(f"证据 {n_claim} 条（强证据 {n_strong} 条）" if n_claim
                         else "还没抽过证据，对图谱没贡献")
-            bits.append("有全文" if file_ok else "只有题录，没有正文")
+            bits.append("有正文，能抽证据" if file_ok else "只有题录（没正文，抽不出证据）")
             st.caption("　·　".join(bits))
+            if not file_ok:
+                st.caption("　为什么没正文：出版社要订阅才能看，系统只下免费的合法版本，不下盗版。"
+                           "补法：点「打开论文」用学校权限下载 PDF，再到上面「二、上传我自己的 PDF」拖进来。")
 
             if doi:
                 st.caption(f"论文编号：`{doi}`")
@@ -187,9 +190,10 @@ def render(store) -> None:
                 b2.button(("看原文 PDF" if is_pdf else "看正文原文"), key=f"show_{doc_id}",
                           use_container_width=True, on_click=_toggle, args=(doc_id,))
             else:
-                b2.button("没有全文", disabled=True, use_container_width=True,
+                b2.button("没有正文", disabled=True, use_container_width=True,
                           key=f"nofull_{doc_id}",
-                          help="这篇只登记了题录。点「打开论文」去下载 PDF，再走上面的上传通道。")
+                          help="这篇只登记了题录：题目、作者、年份、编号都有，就是没有正文。"
+                               "点左边「打开论文」用学校权限下 PDF，回来拖进上传框就有正文了。")
 
             if synthetic:
                 st.warning("这是演示用合成文本，留着会被当成证据，删掉它。")

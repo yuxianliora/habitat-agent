@@ -690,7 +690,35 @@ if page == "文献管理":
     force = st.checkbox("强制重新抽取已抽过的文献（会重新消耗模型调用；证据编号不变、已打的分数保留）",
                         value=False)
     if st.button("开始流水线", type="primary", disabled=not docs):
-        res = pipeline.run_pipeline(docs, store=store, llm=client, force=force)
+        STAGE_ZH = {
+            "INGEST": "读正文、切段落",
+            "LIT_VERIFY": "核对文献真伪",
+            "EXTRACT": "抽取「谁—关系—谁」",
+            "ONTOLOGY_CHECK": "按本体核对",
+            "TRIPLE_VERIFY": "逐条事实核查",
+            "CONFLICT_CHECK": "查说法矛盾",
+            "COMMIT": "写进知识层",
+        }
+        n_stage = max(len(STAGE_ZH), 1)
+        bar = st.progress(0.0, text="开始跑了，第一步要先把每篇正文切块，慢一点是正常的")
+        lines = [f"共 {len(docs)} 篇要跑。每一步都会花模型调用，15 篇通常要跑几分钟，"
+                 "中途别关页面。"]
+
+        def _on_stage(stage: str, status: str, cnt: int) -> None:
+            done = len([x for x in lines if x.startswith("·")])
+            bar.progress(min((done + 1) / n_stage, 1.0),
+                         text=f"第 {done + 1}/{n_stage} 步：{STAGE_ZH.get(stage, stage)}")
+            lines.append(f"· 第 {done + 1} 步 {STAGE_ZH.get(stage, stage)}："
+                         f"{'失败' if cnt < 0 else cnt} 条（{status}）")
+            box.markdown("\n".join(f"- {x}" for x in lines))
+            st.session_state["pipe_lines"] = lines
+
+        box = st.empty()
+        box.markdown("\n".join(f"- {x}" for x in lines))
+        with st.spinner("流水线正在跑，这一步不会凭空跳过，请等进度条走完……"):
+            res = pipeline.run_pipeline(docs, store=store, llm=client, force=force,
+                                        on_stage=_on_stage)
+        bar.progress(1.0, text="跑完了")
         if hasattr(store, "flush_now"):
             store.flush_now()         # 抽完立刻写回云端，别等下次读操作
         st.session_state["run_id"] = res["run_id"]

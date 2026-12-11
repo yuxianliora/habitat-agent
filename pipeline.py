@@ -204,7 +204,8 @@ STAGE_FN = {
 # ------------------------------------------------------------------ 调度
 
 def run_pipeline(doc_ids: list[str], run_id: str | None = None,
-                 store=None, llm=None, resume: bool = True, force: bool = False) -> dict:
+                 store=None, llm=None, resume: bool = True, force: bool = False,
+                 on_stage=None) -> dict:
     store = store or graph.get_store()
     llm = llm or llm_mod.get_llm()
     run_id = run_id or new_run_id()
@@ -242,9 +243,19 @@ def run_pipeline(doc_ids: list[str], run_id: str | None = None,
             store.log_stage(run_id, stage, status, "", cnt)
             store.set_done(run_id, stage)
             summary[stage] = cnt
+            if on_stage:            # 让界面能一步步显示，不然看起来像卡住了
+                try:
+                    on_stage(stage, status, cnt)
+                except Exception:   # noqa: BLE001
+                    pass
         except Exception as e:
             store.log_stage(run_id, stage, "failed", f"{type(e).__name__}: {e}")
             summary[stage] = -1
+            if on_stage:
+                try:
+                    on_stage(stage, "failed", -1)
+                except Exception:   # noqa: BLE001
+                    pass
             break
     return {"run_id": run_id, "summary": summary, "store": store, "skipped_docs": skipped}
 

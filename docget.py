@@ -109,17 +109,71 @@ def _resolve_pmc_dir(url: str) -> str:
     return urllib.parse.urljoin(url, m.group(1))
 
 
-def grab_for(doi: str, fallback_url: str = "") -> tuple[bytes | None, str, str]:
-    """按论文编号找合法的免费版本并取回来。
+def fetch_epmc_text(doi: str) -> tuple[str, str]:
+    """Europe PMC 的全文 XML。出版社挡机器、PMC 要人机校验时，这条路能走通。
 
-    返回 (字节, 实际用的网址, 失败原因)。没有免费版本时明确说出来，
-    而不是让人以为是网络问题。
+    返回 (正文, 用的网址)。同时把 PMID/PMCID 一起查出来，正文取不到就返回空。
+    """
+    import json
+    import re
+
+    doi = (doi or "").strip()
+    if not doi:
+        return "", ""
+    q = urllib.parse.quote(f'DOI:"{doi}"')
+    api = ("https://www.ebi.ac.uk/europepmc/webservices/rest/search?query="
+           + q + "&format=json&resultType=core")
+    try:
+        req = urllib.request.Request(api, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=40) as r:
+            data = json.loads(r.read().decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return "", ""
+    res = (data.get("resultList") or {}).get("result") or []
+    pmcid = ""
+    for it in res:
+        if it.get("pmcid"):
+            pmcid = it["pmcid"]
+            break
+    if not pmcid:
+        return "", ""
+
+    xml_url = f"https://www.ebi.ac.uk/europepmc/webservices/rest/{pmcid}/fullTextXML"
+    try:
+        req = urllib.request.Request(xml_url, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            xml = r.read().decode("utf-8", "ignore")
+    except Exception:  # noqa: BLE001
+        return "", ""
+
+    t = re.search(r"<article-title>(.*?)</article-title>", xml, re.S)
+    title = re.sub(r"<[^>]+>", "", t.group(1)).strip() if t else ""
+    body = re.search(r"<body>(.*?)</body>", xml, re.S)
+    src = body.group(1) if body else xml
+    src = re.sub(r"<title>(.*?)</title>",
+                 lambda m: "\n\n## " + re.sub(r"<[^>]+>", "", m.group(1)) + "\n",
+                 src, flags=re.S)
+    src = re.sub(r"</(p|sec|fig|table-wrap|list-item|abstract)>", "\n\n", src)
+    text = re.sub(r"<[^>]+>", " ", src)
+    text = html.unescape(text)
+    text = re.sub(r"[ \t\u00a0]+", " ", text)
+    text = re.sub(r"\n\s*\n+", "\n\n", text).strip()
+    if len(text) < 2000:
+        return "", ""
+    return f"{html.unescape(title)}\n\n{text}", xml_url
+
+
+def grab_for(doi: str, fallback_url: str = "") -> tuple[bytes | None, str, str]:
+    """按论文编号找合法的免费正文并取回来。
+
+    顺序：先按 Unpaywall 给的免费 PDF 位置逐个试；都不行再走 Europe PMC 的
+    全文 XML（这条路没有人机校验，PMC 收录的论文基本都能拿到纯文本）。
+    返回 (内容, 实际用的网址, 失败原因)。
     """
     doi = (doi or "").strip()
     last = "库里没记论文编号，找不到确定的免费版本"
     if doi:
         urls = _all_pdf_urls(doi)
-        # 有些出版社只给 /doi/pdf/<编号> 这种规范写法，补一个兜底
         urls.append(f"https://doi.org/{doi}")
         last = "这篇出版社没开放免费版本"
         for u in urls:
@@ -133,6 +187,10 @@ def grab_for(doi: str, fallback_url: str = "") -> tuple[bytes | None, str, str]:
             if data:
                 return data, u, ""
             last = err
+
+        text, used = fetch_epmc_text(doi)
+        if text:
+            return text.encode("utf-8"), used, ""
 
     if fallback_url:
         data, err = fetch_pdf(fallback_url)

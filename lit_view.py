@@ -228,7 +228,7 @@ def render(store) -> None:
                     with st.spinner("正在问有没有免费版本，并下载……"):
                         data, used, err = docget.grab_for(doi)
                     if data:
-                        suffix = ".pdf" if data[:4] == b"%PDF" else ".bin"
+                        suffix = ".pdf" if data[:4] == b"%PDF" else ".txt"
                         dst = config.DOC_DIR / f"{doc_id}{suffix}"
                         dst.write_bytes(data)
                         store.upsert_literature({

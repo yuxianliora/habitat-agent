@@ -999,48 +999,51 @@ if page == "文献管理":
                     return k, min(len(q), len(body) - k)
             return -1, 0
 
-        def _para(c: dict, whole: bool = False) -> tuple[str, str, str, bool]:
-            """返回（前文, 依据句, 后文, 是否真在原文里找到）。
-            whole=True 给整块全文（你要连着上下文看就选这个）；
-            whole=False 只给这句前后几句。"""
+        def _render(c: dict, whole: bool) -> tuple[str, bool]:
+            """把这条证据放回原文，返回（HTML, 是否在原文里找到）。
+            模型给的依据句常常只有几个字（比如一个地名 Changjiang），
+            所以它所在的整句用淡蓝底框出来，那几个字再用黄底加粗压上去。"""
+            def e(x: str) -> str:
+                return (x or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
             body = _nws((chunks.get(c.get("chunk_id") or "") or {}).get("text"))
             q = _nws(c.get("quote"))
             i, ln = _find_span(body, q)
             if i < 0:
-                head = body[:2500] if whole else body[:700]
+                head = body[:2500] if whole else body[:800]
                 tail = "…" if len(body) > len(head) else ""
-                return head + tail, q, "", False
-            if whole:
-                pre = ("…" if i > 0 else "") + body[:i]
-                post = body[i + ln:] + ("…" if i + ln < len(body) else "")
-                return pre, body[i:i + ln], post, True
-            start = max(0, i - 600)
-            for sep in (". ", "? ", "! ", "。", "；"):
-                k = body.rfind(sep, start, i)
+                return ("<div style='line-height:1.9;font-size:15px'>"
+                        + e(head + tail) + "</div>"), False
+            seps = (". ", "? ", "! ", ".” ", "。", "；")
+            s0 = 0
+            for sep in seps:
+                k = body.rfind(sep, max(0, i - 900), i)
                 if k >= 0:
-                    start = k + len(sep)
-                    break
-            end = min(len(body), i + ln + 600)
-            cut = -1
-            for sep in (". ", "? ", "! ", "。", "；"):
-                j = body.find(sep, i + ln, end)
-                if j >= 0 and (cut < 0 or j < cut):
-                    cut = j + len(sep)
-            if cut > 0:
-                end = cut
-            pre = ("…" if start > 0 else "") + body[start:i]
-            post = body[i + ln:end] + ("…" if end < len(body) else "")
-            return pre, body[i:i + ln], post, True
-
-        def _hl(pre: str, real: str, post: str) -> str:
-            """把原文排出来，依据句用黄底加粗标出来，一眼能扫到。"""
-            def e(x: str) -> str:
-                return (x or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-            return ("<div style='line-height:2.0;font-size:15px'>" + e(pre)
-                    + "<mark style='background:#ffe066;color:#111;font-weight:700;"
-                      "padding:2px 4px;border-radius:3px;box-shadow:0 0 0 2px #ffd43b'>"
-                    + e(real) + "</mark>" + e(post) + "</div>")
+                    s0 = max(s0, k + len(sep))
+            s1 = len(body)
+            for sep in seps:
+                j = body.find(sep, i + ln, min(len(body), i + ln + 900))
+                if j >= 0:
+                    s1 = min(s1, j + len(sep))
+            if whole:
+                pre, post = body[:s0], body[s1:]
+                pre = ("…" if s0 > 0 else "") + pre
+                post = post + ("…" if s1 < len(body) else "")
+            else:
+                pre = body[max(0, s0 - 320):s0]
+                post = body[s1:s1 + 320]
+                pre = ("…" if s0 > 320 else "") + pre
+                post = post + ("…" if s1 + 320 < len(body) else "")
+            sent = body[s0:s1]
+            a, b = max(0, i - s0), min(len(sent), i - s0 + ln)
+            inner = (e(sent[:a])
+                     + "<mark style='background:#ffe066;color:#111;font-weight:700;"
+                       "padding:1px 3px;border-radius:3px;box-shadow:0 0 0 2px #ffd43b'>"
+                     + e(sent[a:b]) + "</mark>" + e(sent[b:]))
+            html = ("<div style='line-height:2.0;font-size:15px'>" + e(pre)
+                    + "<span style='background:#e7f5ff;border-radius:4px'>" + inner + "</span>"
+                    + e(post) + "</div>")
+            return html, True
 
         def _mk(x: str) -> str:
             """原文偶尔带 * _ [ 这些符号，交给 markdown 前先转义，别被吃掉。"""
@@ -1070,7 +1073,7 @@ if page == "文献管理":
         for i, c in enumerate(cl, 1):
             if c["claim_id"] not in show_ids:
                 continue
-            pre, real, post, found = _para(c, whole=whole)
+            html, found = _render(c, whole)
             ch_now = chunks.get(c.get("chunk_id") or "") or {}
             head = (f"**第 {i} 条** · {ST_ZH.get(c['review_status'], c['review_status'])}"
                     f" · {_lv(c)} · {c['s_name']} —{_rel(c)}→ {c['o_name']}"
@@ -1083,10 +1086,10 @@ if page == "文献管理":
             if not found:
                 st.warning("⚠ 模型给的那句引文在这篇原文里找不到（这就是它被判作废的原因）。"
                            "下面是它所在那一块的原文，你自己扫一眼有没有这个说法：")
-                st.markdown("> " + pre)
-                st.markdown("它声称的依据句：「" + real + "」")
+                st.markdown(html, unsafe_allow_html=True)
+                st.markdown("它声称的依据句：「" + (c.get("quote") or "") + "」")
             else:
-                st.markdown(_hl(pre, real, post), unsafe_allow_html=True)
+                st.markdown(html, unsafe_allow_html=True)
                 zh = zh_cache.get((c["claim_id"], c.get("quote") or ""), "")
                 if zh:
                     st.info("依据句中文：" + zh)

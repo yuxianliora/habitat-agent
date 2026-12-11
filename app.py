@@ -999,8 +999,8 @@ if page == "文献管理":
                     return k, min(len(q), len(body) - k)
             return -1, 0
 
-        def _render(c: dict, whole: bool) -> tuple[str, bool]:
-            """把这条证据放回原文，返回（HTML, 是否在原文里找到）。
+        def _render(c: dict, whole: bool) -> tuple[str, tuple[str, str, str, bool]]:
+            """把这条证据放回原文，返回（HTML, （前文, 依据句, 后文, 是否找到））。
             模型给的依据句常常只有几个字（比如一个地名 Changjiang），
             所以它所在的整句用淡蓝底框出来，那几个字再用黄底加粗压上去。"""
             def e(x: str) -> str:
@@ -1012,8 +1012,8 @@ if page == "文献管理":
             if i < 0:
                 head = body[:2500] if whole else body[:800]
                 tail = "…" if len(body) > len(head) else ""
-                return ("<div style='line-height:1.9;font-size:15px'>"
-                        + e(head + tail) + "</div>"), False
+                return (("<div style='line-height:1.9;font-size:15px'>"
+                         + e(head + tail) + "</div>"), (head + tail, "", "", False))
             seps = (". ", "? ", "! ", ".” ", "。", "；")
             s0 = 0
             for sep in seps:
@@ -1043,7 +1043,18 @@ if page == "文献管理":
             html = ("<div style='line-height:2.0;font-size:15px'>" + e(pre)
                     + "<span style='background:#e7f5ff;border-radius:4px'>" + inner + "</span>"
                     + e(post) + "</div>")
-            return html, True
+            return html, (pre, body[i:i + ln], post, True)
+
+        def _zh_html(z0: str, z1: str, z2: str) -> str:
+            """中文版原文：依据句同样黄底，整句淡蓝底，跟英文一一对应。"""
+            def e(x: str) -> str:
+                return (x or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+            return ("<div style='line-height:2.0;font-size:15px'>" + e(z0)
+                    + "<span style='background:#e7f5ff;border-radius:4px'>"
+                    + "<mark style='background:#ffe066;color:#111;font-weight:700;"
+                      "padding:1px 3px;border-radius:3px'>" + e(z1) + "</mark>"
+                    + "</span>" + e(z2) + "</div>")
 
         def _mk(x: str) -> str:
             """原文偶尔带 * _ [ 这些符号，交给 markdown 前先转义，别被吃掉。"""
@@ -1073,7 +1084,7 @@ if page == "文献管理":
         for i, c in enumerate(cl, 1):
             if c["claim_id"] not in show_ids:
                 continue
-            html, found = _render(c, whole)
+            html, (pre, real, post, found) = _render(c, whole)
             ch_now = chunks.get(c.get("chunk_id") or "") or {}
             head = (f"**第 {i} 条** · {ST_ZH.get(c['review_status'], c['review_status'])}"
                     f" · {_lv(c)} · {c['s_name']} —{_rel(c)}→ {c['o_name']}"
@@ -1090,9 +1101,33 @@ if page == "文献管理":
                 st.markdown("它声称的依据句：「" + (c.get("quote") or "") + "」")
             else:
                 st.markdown(html, unsafe_allow_html=True)
-                zh = zh_cache.get((c["claim_id"], c.get("quote") or ""), "")
-                if zh:
-                    st.info("依据句中文：" + zh)
+                zh_sent = zh_cache.get((c["claim_id"], c.get("quote") or ""), "")
+                if zh_sent:
+                    st.info("依据句中文：" + zh_sent)
+
+                # ---------------- 整段原文的中文（你要看得懂，不能只给英文） ----------------
+                want_zh = st.checkbox("这段原文也给我看中文（翻一次就记住，再看不再花钱）",
+                                      key="pz_" + c["claim_id"])
+                if want_zh:
+                    pz = st.session_state.setdefault("passage_zh", {})
+                    pkey = (c["claim_id"], bool(whole))
+                    if pkey in pz:
+                        z0, z1, z2 = pz[pkey]
+                        st.markdown("**中文**")
+                        st.markdown(_zh_html(z0, z1, z2), unsafe_allow_html=True)
+                    else:
+                        n_chars = len(pre) + len(real) + len(post)
+                        if st.button(f"把这段翻成中文（约 {n_chars} 字符，一次模型调用）",
+                                     key="pzb_" + c["claim_id"]):
+                            with st.spinner("正在翻译，等十几秒……"):
+                                got, err = search.translate_passage_dbg([pre, real, post])
+                            if err:
+                                st.error("没翻成：" + err)
+                                st.caption("如果提示被截断，把“显示整块全文”的勾去掉，只翻这一句前后几句再试。")
+                            else:
+                                pz[pkey] = (got.get(0, ""), got.get(1, ""), got.get(2, ""))
+                                st.session_state["passage_zh"] = pz
+                                st.rerun()
             if how.startswith("一条一条"):
                 doi = (lit_now.get("doi") or "").strip()
                 if doi:

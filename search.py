@@ -312,6 +312,82 @@ def translate_lines_dbg(lines: list[str]) -> tuple[dict[int, str], str]:
     return out, "" if out else "解析后一条都没拿到"
 
 
+_PASSAGE_SYSTEM = """你是学术文献段落翻译助手。用户会给若干段英文原文，可能是“前文”“依据句”“后文”三段。
+把每一段分别译成通顺、准确、能直接读的中文。
+要求：
+1) 忠实原意，不增不减不概括，不要合并段落，不要加标题；
+2) 逐段对应输出，段的序号不能错；
+3) 物种中文名用通行叫法（Hainan gibbon→海南长臂猿，Nomascus hainanus→海南长臂猿，
+   gibbon→长臂猿）；
+4) 地名用通行中文（Hainan→海南，Bawangling→霸王岭，Changjiang→昌江，Baisha→白沙，
+   Dongfang→东方，Limu Mountain→黎母山，Hainan Tropical Rainforest National Park→
+   海南热带雨林国家公园）；
+5) 专业术语用国内文献常用译法（canopy→林冠层，canopy cover→郁闭度，brachiation→臂行，
+   positional behavior→姿势行为，substrate→支撑物，home range→家域，
+   food plant→食源植物，corridor→廊道，habitat restoration→生境修复，
+   secondary forest→次生林）；
+6) 保留数字、单位、年份、经纬度、图表编号；
+7) 只输出 JSON，不要任何解释。
+输出格式：{"translations":[{"i":0,"zh":"第一段中文"},{"i":1,"zh":"第二段中文"}]}"""
+
+
+def _split_long(t: str, n: int = 2200) -> list[str]:
+    """太长的段落先按句号切开，避免一次请求超出模型输出上限。"""
+    t = t or ""
+    if len(t) <= n:
+        return [t]
+    out, buf = [], ""
+    for piece in t.replace("? ", "?|").replace("! ", "!|").replace(". ", ".|").split("|"):
+        if len(buf) + len(piece) > n and buf:
+            out.append(buf)
+            buf = piece
+        else:
+            buf += piece
+    if buf:
+        out.append(buf)
+    return out
+
+
+def translate_passage_dbg(parts: list[str]) -> tuple[dict[int, str], str]:
+    """把“前文/依据句/后文”三段原文各译成中文，一次调用。返回 {序号: 中文} 和失败原因。
+    单段过长时内部切块，译文按原顺序拼回去，对外仍是三段。"""
+    if not any((p or "").strip() for p in parts):
+        return {}, ""
+    groups: list[list[str]] = [_split_long(p) for p in parts]
+    flat: list[str] = [x for g in groups for x in g if x.strip()]
+    if not flat:
+        return {}, ""
+    try:
+        import llm
+        if llm.get_llm().mode != "openai":
+            return {}, f"当前抽取模式是 {llm.get_llm().mode}，没配模型就不翻译"
+        user = "段落列表：\n" + "\n\n".join(f"【{i}】{t}" for i, t in enumerate(flat))
+        budget = 400 + int(sum(len(t) for t in flat) * 1.6)
+        data = llm.json_chat(_PASSAGE_SYSTEM, user, max_tokens=min(8000, budget))
+    except Exception as e:  # noqa: BLE001
+        return {}, f"{type(e).__name__}: {e}"
+    if not isinstance(data, dict) or not data.get("translations"):
+        return {}, f"模型返回里没有 translations 字段：{str(data)[:160]}"
+    got: dict[int, str] = {}
+    for it in (data.get("translations") or []):
+        try:
+            i = int(it.get("i"))
+            zh = (it.get("zh") or "").strip()
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if zh:
+            got[i] = zh
+    if not got:
+        return {}, "解析后一条都没拿到（可能被输出长度截断，去掉“整块全文”再试一次）"
+    out: dict[int, str] = {}
+    pos = 0
+    for gi, g in enumerate(groups):
+        seg = [got.get(pos + k, "") for k in range(len(g))]
+        pos += len(g)
+        out[gi] = "".join(seg)
+    return out, ""
+
+
 _ZH_SYSTEM = """你是学术文献标题翻译助手。把用户给的英文论文标题逐条译成简洁、准确的中文标题。
 要求：
 1) 物种中文名用通行叫法（Hainan gibbon→海南长臂猿，Nomascus hainanus→海南长臂猿）；

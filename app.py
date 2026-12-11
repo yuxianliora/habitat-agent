@@ -932,6 +932,25 @@ if page == "文献管理":
                     f"｜{_lv(c)} {float(c.get('confidence') or 0):.2f}"
                     f"｜{c['s_name']} —{_rel(c)}→ {c['o_name']}｜“{_q(c, 36)}”")
 
+        def _why(c: dict) -> str:
+            """这条为什么待确认 / 为什么作废，直接说人话。"""
+            stt = c.get("review_status")
+            why = (c.get("reject_reason") or "").strip()
+            lv = c.get("evidence_level")
+            if stt == "expert_approved":
+                return why or "已确认：L1 强证据，已经写成关系边"
+            if stt == "expert_rejected":
+                if why:
+                    return why
+                return "作废：证据强度不够（引文对不上原文，或没有明确说出这个关系）"
+            if stt == "conflict":
+                return why or "说法打架：同一个主语、同一个关系出现了不同宾语，等你裁决"
+            if why:
+                return why
+            if lv == "L2":
+                return "待确认：L2 中等证据，流水线不替下结论，等人工点头"
+            return "待确认：流水线抽出来还没人确认过"
+
         cnt = {}
         for c in cl:
             cnt[ST_ZH.get(c["review_status"], c["review_status"])] = \
@@ -944,28 +963,44 @@ if page == "文献管理":
               "分数": round(float(c.get("confidence") or 0), 2),
               "主语": c["s_name"], "关系": _rel(c), "宾语": c["o_name"],
               "页": c.get("page") or "-", "章节": _sec(c),
+              "为什么是这个状态": _why(c),
               "依据的原文": _q(c, 120)}
              for i, c in enumerate(cl, 1)],
             use_container_width=True, hide_index=True, height=min(420, 60 + 35 * len(cl)),
         )
-        sel = st.multiselect("勾出要删的那几条（可多选，勾完点右边的按钮）",
+
+        def _del_and_refresh(ids: list[str], what: str) -> None:
+            n = store.delete_claims(ids) if hasattr(store, "delete_claims") else 0
+            pipeline.rebuild_edges(store)
+            flush_store()
+            st.success(f"删掉了{what} {n} 条，关系边已按剩下的证据重建。")
+            st.rerun()
+
+        n_rej = [c["claim_id"] for c in cl if c["review_status"] == "expert_rejected"]
+        n_pend = [c["claim_id"] for c in cl if c["review_status"] in ("pending", "conflict")]
+        n_conf = [c["claim_id"] for c in cl if c["review_status"] == "conflict"]
+        st.markdown("**一键清理**（点下去立刻删，不可恢复）")
+        q1, q2, q3 = st.columns(3)
+        if q1.button(f"删掉这篇已作废的 {len(n_rej)} 条", disabled=not n_rej,
+                     use_container_width=True):
+            _del_and_refresh(n_rej, "所有已作废的")
+        if q2.button(f"删掉这篇说法打架的 {len(n_conf)} 条", disabled=not n_conf,
+                     use_container_width=True):
+            _del_and_refresh(n_conf, "所有说法打架的")
+        if q3.button(f"删掉这篇待确认的 {len(n_pend)} 条", disabled=not n_pend,
+                     use_container_width=True):
+            _del_and_refresh(n_pend, "所有待确认的")
+
+        sel = st.multiselect("只想删其中几条？在这里勾（可多选）",
                              [c["claim_id"] for c in cl], format_func=lambda k: _cl_label(
                                  next(c for c in cl if c["claim_id"] == k)))
         cA, cB = st.columns([1, 1])
         if cA.button(f"删掉勾中的 {len(sel)} 条", disabled=not sel):
-            n = store.delete_claims(sel) if hasattr(store, "delete_claims") else 0
-            pipeline.rebuild_edges(store)
-            flush_store()
-            st.success(f"删掉了 {n} 条证据，关系边已按剩下的证据重建。")
-            st.rerun()
+            _del_and_refresh(sel, "勾中的")
         with cB.expander(f"危险：删掉这篇抽到的全部 {len(cl)} 条"):
             sure = st.checkbox("我确认全删，删了不可恢复")
             if st.button("确认全删", disabled=not sure):
-                n = store.delete_claims([c["claim_id"] for c in cl])
-                pipeline.rebuild_edges(store)
-                flush_store()
-                st.success(f"删掉了 {n} 条证据，关系边已重建。")
-                st.rerun()
+                _del_and_refresh([c["claim_id"] for c in cl], "这篇全部")
 
     if st.session_state.get("run_id"):
         st.subheader("运行日志")

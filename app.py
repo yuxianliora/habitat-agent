@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import time
 
 import streamlit as st
 from streamlit.components.v1 import html as st_html
@@ -690,35 +691,37 @@ if page == "文献管理":
     force = st.checkbox("强制重新抽取已抽过的文献（会重新消耗模型调用；证据编号不变、已打的分数保留）",
                         value=False)
     if st.button("开始流水线", type="primary", disabled=not docs):
-        STAGE_ZH = {
-            "INGEST": "读正文、切段落",
-            "LIT_VERIFY": "核对文献真伪",
-            "EXTRACT": "抽取「谁—关系—谁」",
-            "ONTOLOGY_CHECK": "按本体核对",
-            "TRIPLE_VERIFY": "逐条事实核查",
-            "CONFLICT_CHECK": "查说法矛盾",
-            "COMMIT": "写进知识层",
-        }
-        n_stage = max(len(STAGE_ZH), 1)
-        bar = st.progress(0.0, text="开始跑了，第一步要先把每篇正文切块，慢一点是正常的")
-        lines = [f"共 {len(docs)} 篇要跑。每一步都会花模型调用，15 篇通常要跑几分钟，"
-                 "中途别关页面。"]
+        n_stage = len(pipeline.STAGE_ZH)
+        t_start = time.time()
+        lines: list[str] = []
+        state = {"done": 0}
+        bar = st.progress(0.0, text="准备开始……")
+        st.caption("下面是执行过程直播：每篇文献、每块正文、每条证据正在做什么都会逐行写出来，"
+                   "跑完可以在「运行日志」里翻完整记录。")
+        live = st.empty()
+
+        def _paint() -> None:
+            live.code("\n".join(lines[-45:]), language=None, height=340)
+
+        def _log(msg: str) -> None:
+            lines.append(f"[{time.time() - t_start:6.1f}s] {msg}")
+            _paint()
 
         def _on_stage(stage: str, status: str, cnt: int) -> None:
-            done = len([x for x in lines if x.startswith("·")])
-            bar.progress(min((done + 1) / n_stage, 1.0),
-                         text=f"第 {done + 1}/{n_stage} 步：{STAGE_ZH.get(stage, stage)}")
-            lines.append(f"· 第 {done + 1} 步 {STAGE_ZH.get(stage, stage)}："
-                         f"{'失败' if cnt < 0 else cnt} 条（{status}）")
-            box.markdown("\n".join(f"- {x}" for x in lines))
-            st.session_state["pipe_lines"] = lines
+            state["done"] += 1
+            zh = pipeline.STAGE_ZH.get(stage, stage)
+            bar.progress(min(state["done"] / n_stage, 1.0),
+                         text=f"第 {state['done']}/{n_stage} 步：{zh}")
+            if status != "skipped":
+                lines.append(f"[{time.time() - t_start:6.1f}s] ✔ {zh}："
+                             f"{'失败' if cnt < 0 else cnt} 条")
+                _paint()
 
-        box = st.empty()
-        box.markdown("\n".join(f"- {x}" for x in lines))
-        with st.spinner("流水线正在跑，这一步不会凭空跳过，请等进度条走完……"):
-            res = pipeline.run_pipeline(docs, store=store, llm=client, force=force,
-                                        on_stage=_on_stage)
+        _log(f"开跑：这次 {len(docs)} 篇，共 {n_stage} 步。每步都要调模型，15 篇大概几分钟。")
+        res = pipeline.run_pipeline(docs, store=store, llm=client, force=force,
+                                    on_stage=_on_stage, on_log=_log)
         bar.progress(1.0, text="跑完了")
+        st.session_state["pipe_lines"] = lines
         if hasattr(store, "flush_now"):
             store.flush_now()         # 抽完立刻写回云端，别等下次读操作
         st.session_state["run_id"] = res["run_id"]

@@ -24,7 +24,32 @@ import verify
 STAGES = ["INGEST", "LIT_VERIFY", "EXTRACT", "ONTOLOGY_CHECK",
           "TRIPLE_VERIFY", "CONFLICT_CHECK", "COMMIT", "REPORT_CHECK"]
 
+STAGE_ZH = {
+    "INGEST": "读正文、切段落",
+    "LIT_VERIFY": "核对文献真伪",
+    "EXTRACT": "抽取「谁—关系—谁」",
+    "ONTOLOGY_CHECK": "按本体白名单核对",
+    "TRIPLE_VERIFY": "逐条回原文核查并打分",
+    "CONFLICT_CHECK": "查说法矛盾",
+    "COMMIT": "写进知识层",
+}
+
 QUALIFIED = {"verified", "user_uploaded"}
+
+
+def _short(s, n: int = 36) -> str:
+    s = (s or "").replace("\n", " ").strip()
+    return s if len(s) <= n else s[:n] + "…"
+
+
+def _say(ctx: dict, msg: str) -> None:
+    """往界面那口“直播窗”里写一行。没有回调就什么也不做。"""
+    cb = ctx.get("log")
+    if cb:
+        try:
+            cb(msg)
+        except Exception:  # noqa: BLE001  界面挂了不能拖垮流水线
+            pass
 
 
 def new_run_id() -> str:
@@ -37,20 +62,28 @@ def _stage_ingest(ctx: dict) -> tuple[str, int]:
     """把文献正文切块入库。已有块就跳过，避免重复。"""
     store, count = ctx["store"], 0
     for doc_id in ctx["doc_ids"]:
+        lit0 = store.get_literature(doc_id) or {}
+        name = _short(lit0.get("title") or doc_id)
         if store.list_chunks(doc_id):
+            _say(ctx, f"《{name}》：之前已经切过块，这一步跳过")
             continue
-        lit = store.get_literature(doc_id) or {}
+        lit = lit0
         path = lit.get("path")
         if not path:
+            _say(ctx, f"《{name}》：没有正文文件（只有题录），跳过")
             continue
         try:
             text = verify.read_document_text(path)
         except Exception as e:
             store.log_stage(ctx["run_id"], "INGEST", "failed", f"{doc_id} 读取失败：{e}")
+            _say(ctx, f"《{name}》：正文读不出来（{type(e).__name__}），跳过")
             continue
+        made = 0
         for chunk in extract.split_into_chunks(doc_id, text):
             store.add_chunk(chunk)
-            count += 1
+            made += 1
+        count += made
+        _say(ctx, f"《{name}》：正文 {len(text)} 字 → 切成 {made} 块，可以拿去抽了")
     return "ok", count
 
 
@@ -61,7 +94,9 @@ def _stage_lit_verify(ctx: dict) -> tuple[str, int]:
         lit = store.get_literature(doc_id)
         if not lit:
             continue
+        name = _short(lit.get("title") or doc_id)
         if lit.get("verify_status") in QUALIFIED:
+            _say(ctx, f"《{name}》：已经是 {lit.get('verify_status')}，不用再核")
             continue
         result = verify.verify_literature({
             "title": lit.get("title"), "doi": lit.get("doi"), "year": lit.get("year")})
@@ -72,6 +107,7 @@ def _stage_lit_verify(ctx: dict) -> tuple[str, int]:
         if result["status"] == "network_failed":
             store.log_stage(ctx["run_id"], "LIT_VERIFY", "warn",
                             f"{lit.get('title')} 网络不可达，请稍后重试或手工上传")
+        _say(ctx, f"《{name}》：判定 {result['status']} —— {_short(result.get('reason') or '', 60)}")
         count += 1
     return "ok", count
 
@@ -79,14 +115,26 @@ def _stage_lit_verify(ctx: dict) -> tuple[str, int]:
 def _stage_extract(ctx: dict) -> tuple[str, int]:
     """抽取候选三元组，全部先写进证据层，一条都不直接进知识层。"""
     store, llm, count = ctx["store"], ctx["llm"], 0
-    for doc_id in ctx["doc_ids"]:
+    for n_doc, doc_id in enumerate(ctx["doc_ids"], 1):
         lit = store.get_literature(doc_id) or {}
+        name = _short(lit.get("title") or doc_id)
         if lit.get("verify_status") not in QUALIFIED:
+            _say(ctx, f"《{name}》：没通过文献校验（{lit.get('verify_status')}），不抽")
             continue
-        for chunk in store.list_chunks(doc_id):
+        chunks = store.list_chunks(doc_id)
+        _say(ctx, f"开始抽第 {n_doc}/{len(ctx['doc_ids'])} 篇《{name}》，共 {len(chunks)} 块，"
+                  f"每块调一次模型")
+        got_doc = 0
+        for i, chunk in enumerate(chunks, 1):
+            got = 0
             for t in extract.extract_from_chunk(chunk, llm, ctx["run_id"]):
                 store.add_claim(t)
-                count += 1
+                got += 1
+            count += got
+            got_doc += got
+            _say(ctx, f"　第 {i}/{len(chunks)} 块 → 抽出 {got} 条三元组"
+                      f"（这篇累计 {got_doc} 条）")
+        _say(ctx, f"《{name}》抽完：{got_doc} 条三元组进证据池")
     return "ok", count
 
 
@@ -95,13 +143,18 @@ def _stage_ontology(ctx: dict) -> tuple[str, int]:
     store = ctx["store"]
     claims = store.list_claims(run_id=ctx["run_id"], status="pending")
     rejected = 0
+    checked = 0
     for c in claims:
         if float(c.get("confidence") or 0) > 0:
             continue                      # 已打过分的不重复判定
+        checked += 1
         ok, why = ontology.validate_claim(c)
         if not ok:
             store.update_claim(c["claim_id"], review_status="expert_rejected", reject_reason=why)
             rejected += 1
+            _say(ctx, f"　驳回《{c['s_name']} —{c['rel']}→ {c['o_name']}》：{_short(why, 50)}")
+    _say(ctx, f"本体校验：查了 {checked} 条，白名单驳回 {rejected} 条，"
+              f"其余 {checked - rejected} 条进下一步核查")
     return "ok", rejected
 
 
@@ -111,21 +164,30 @@ def _stage_triple_verify(ctx: dict) -> tuple[str, int]:
     claims = [c for c in store.list_claims(run_id=ctx["run_id"], status="pending")
               if float(c.get("confidence") or 0) == 0]
     scored = 0
-    for c in claims:
+    total = len(claims)
+    _say(ctx, f"要逐条核查 {total} 条（每条一次模型调用，这一步最慢）")
+    for i, c in enumerate(claims, 1):
         quote = c.get("quote") or ""
         chunk = store.get_chunk(c["chunk_id"]) or {}
+        tag = f"《{_short(c['s_name'], 14)} —{c['rel']}→ {_short(c['o_name'], 14)}》"
         ok, _, _ = verify.check_quote_in_chunk(quote, chunk.get("text", ""))
         if not ok:
             store.update_claim(c["claim_id"], review_status="expert_rejected",
                                reject_reason="引文无法在原文定位")
+            _say(ctx, f"　{i}/{total} {tag}：原文里找不到这句引文，作废")
             continue
         conf, level = verify.score_claim(c, quote, c.get("section", "body"), llm)
         if level == "reject":
             store.update_claim(c["claim_id"], confidence=conf, evidence_level="reject",
                                review_status="expert_rejected", reject_reason="证据强度不足")
+            _say(ctx, f"　{i}/{total} {tag}：{conf:.2f} 分，证据太弱，作废")
         else:
             store.update_claim(c["claim_id"], confidence=conf, evidence_level=level)
             scored += 1
+            _say(ctx, f"　{i}/{total} {tag}：{conf:.2f} 分，留作 {level}")
+        if i % 20 == 0:
+            _say(ctx, f"进度：核完 {i}/{total}，已留 {scored} 条")
+    _say(ctx, f"核查结束：{total} 条里留下 {scored} 条，作废 {total - scored} 条")
     return "ok", scored
 
 
@@ -156,6 +218,9 @@ def _stage_conflict(ctx: dict) -> tuple[str, int]:
                 c["claim_id"], "conflict",
                 f"{s} 的 {rel} 在同一维度（{o_type}）存在多个取值：{sorted(objs)}")
             conflicts += 1
+        _say(ctx, f"　发现矛盾：{s} 的 {rel} 同时被说成 {sorted(objs)}，"
+                  f"{len(flat)} 条先挂起，等人来裁决")
+    _say(ctx, f"矛盾检查：{len(groups)} 个单值关系组，标出 {conflicts} 条待裁决")
     return "ok", conflicts
 
 
@@ -187,6 +252,7 @@ def _stage_commit(ctx: dict) -> tuple[str, int]:
             store.set_claim_status(anc["claim_id"], "expert_approved",
                                    f"与 {target['o_name']} 互为上下位，已归并为同一条边的证据")
             committed += 1
+    _say(ctx, f"写进知识层：{committed} 条强证据变成关系边")
     return "ok", committed
 
 
@@ -205,7 +271,7 @@ STAGE_FN = {
 
 def run_pipeline(doc_ids: list[str], run_id: str | None = None,
                  store=None, llm=None, resume: bool = True, force: bool = False,
-                 on_stage=None) -> dict:
+                 on_stage=None, on_log=None) -> dict:
     store = store or graph.get_store()
     llm = llm or llm_mod.get_llm()
     run_id = run_id or new_run_id()
@@ -225,19 +291,29 @@ def run_pipeline(doc_ids: list[str], run_id: str | None = None,
                 fresh.append(did)
         doc_ids = fresh
 
-    ctx = {"store": store, "llm": llm, "doc_ids": doc_ids, "run_id": run_id}
+    _say({"log": on_log},
+         f"本次要跑 {len(doc_ids)} 篇；另有 {len(skipped)} 篇之前抽过，自动跳过，不重复烧模型")
+
+    ctx = {"store": store, "llm": llm, "doc_ids": doc_ids, "run_id": run_id, "log": on_log}
     summary: dict[str, int] = {}
     if not doc_ids:
         store.log_stage(run_id, "INGEST", "skipped",
                         f"{len(skipped)} 篇文献都已抽取过，本次没有新文献，未重复抽取")
+        _say(ctx, f"{len(skipped)} 篇都抽过了，这次没有新文献可跑")
         return {"run_id": run_id, "summary": summary, "store": store, "skipped_docs": skipped}
 
-    for stage in STAGES:
-        if stage == "REPORT_CHECK":
-            continue                  # 这一步属于报告阶段，见 report.assemble
+    steps = [s for s in STAGES if s != "REPORT_CHECK"]      # REPORT_CHECK 属于报告阶段
+    for i, stage in enumerate(steps, 1):
         if resume and store.is_done(run_id, stage):
             store.log_stage(run_id, stage, "skipped", "checkpoint 已存在，跳过")
+            _say(ctx, f"第 {i}/{len(steps)} 步 {STAGE_ZH[stage]}：本次运行的检查点里已经做完，跳过")
+            if on_stage:
+                try:
+                    on_stage(stage, "skipped", -1)
+                except Exception:   # noqa: BLE001
+                    pass
             continue
+        _say(ctx, f"—— 第 {i}/{len(steps)} 步开始：{STAGE_ZH[stage]} ——")
         try:
             status, cnt = STAGE_FN[stage](ctx)
             store.log_stage(run_id, stage, status, "", cnt)
@@ -257,6 +333,7 @@ def run_pipeline(doc_ids: list[str], run_id: str | None = None,
                 except Exception:   # noqa: BLE001
                     pass
             break
+    _say(ctx, f"流水线跑完，运行编号 {run_id}")
     return {"run_id": run_id, "summary": summary, "store": store, "skipped_docs": skipped}
 
 

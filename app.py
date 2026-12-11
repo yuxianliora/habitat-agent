@@ -325,18 +325,22 @@ if page == "文献管理":
         for it in merged:
             counts[it.get("source", "?")] = counts.get(it.get("source", "?") or "?", 0) + 1
         src_line = "、".join(f"{k} {v} 条" for k, v in counts.items())
+        # 库里已有的直接不显示：省得你一条条看过去，结果里只留“还没有的”
         n_in_lib = sum(1 for it in merged if it.get("in_lib"))
+        shown = [it for it in merged if not it.get("in_lib")]
         if not merged:
             st.info("这个主题一条都没搜到。换个词，或把起始年份调早。")
         else:
-            st.markdown(f"**英文期刊 {len(merged)} 篇（第 {pg} 批）**（{src_line}）")
+            st.markdown(f"**英文期刊 {len(shown)} 篇（第 {pg} 批）**（{src_line}）")
             if n_in_lib:
-                st.caption(f"其中 **{n_in_lib} 篇你库里已经有了**，标题前标了 📚，不用再下载。")
+                st.caption(f"另有 **{n_in_lib} 篇你库里已经有了，已自动隐藏不显示**（要看就去「四、文献列表」）。")
             st.caption("同一个关键词，第 1 批每回都一样——这是库按相关性排好的固定顺序，不是出错。"
                        "想要新的：点上面的「换一批」往后翻，或者换关键词。翻到底了会只剩几条甚至空。")
             st.caption("🟢 免费全文，点开就能下　🟡 有正文但出版社要钱，需学校账号或校园网　"
                        "🔴 只有题录，没正文")
-            for i, it in enumerate(merged):
+            if not shown:
+                st.info("这批里每一条你库里都已经有了，所以一条都没显示。点「换一批」往后翻。")
+            for i, it in enumerate(shown):
                 doi = (it.get("doi") or "").strip()
                 en = (it.get("title") or "").strip()
                 zh = (zh_map.get(i) or "").strip()
@@ -348,8 +352,6 @@ if page == "文献管理":
                     st.markdown(f"{i+1}. {mark}[{head}]({it['url']})")
                 else:
                     st.markdown(f"{i+1}. {mark}{head}")
-                if it.get("in_lib"):
-                    st.caption("　📚 这篇你库里已经有了，不用再下载；想删或想改，去「四、文献列表」找它")
                 if zh:
                     st.caption(f"　英文原标题：{en[:120]}")
                 bits = [f"{it.get('year') or '年份未知'} 年"]

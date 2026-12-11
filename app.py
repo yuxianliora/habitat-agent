@@ -1216,6 +1216,21 @@ if page == "文献管理":
                 doi = (lit_now.get("doi") or "").strip()
                 if doi:
                     st.link_button("打开这篇原文（DOI 链接）", "https://doi.org/" + doi)
+                g1, g2 = st.columns(2)
+                if g1.button("这条该抽到 → 存进标准答案", key="gok_" + c["claim_id"],
+                             use_container_width=True):
+                    store.add_gold({"doc_id": pick_doc, "s_name": c["s_name"], "rel": c["rel"],
+                                    "o_name": c["o_name"], "gold": 1,
+                                    "note": "人工确认：原文 " + (c.get("quote") or "")[:90]})
+                    flush_store()
+                    st.success("已存进标准答案。以后跑评测，这条抽到了才算对。")
+                if g2.button("这篇不该抽这条 → 存成错例", key="gno_" + c["claim_id"],
+                             use_container_width=True):
+                    store.add_gold({"doc_id": pick_doc, "s_name": c["s_name"], "rel": c["rel"],
+                                    "o_name": c["o_name"], "gold": 0,
+                                    "note": "人工确认：这篇没这么说，抽到就算多抽"})
+                    flush_store()
+                    st.success("已存成错例。以后跑评测，它再从这篇抽出这条就算多抽。")
             st.divider()
 
         def _del_and_refresh(ids: list[str], what: str) -> None:
@@ -1671,6 +1686,60 @@ else:
                    "**原话真能找到**＝它说「书上写着」的那些话，有多少真的能在原文里逐字搜到，"
                    "这个数是底线，低了就说明它在编。")
         st.caption("标准答案放在 data/gold_triples.csv，每行都写了出处原句，谁都能拿原文重算一遍。")
+        st.caption(f"这次比对用的基准集：**{m.get('source', 'data/gold_triples.csv')}**，"
+                   f"覆盖 {m.get('n_docs', 0)} 篇文献。")
+        st.caption("想自己往里加？下面是那份标准答案的现状，可以直接补、可以直接删——"
+                   "加完再点一次「运行评测」就按新答案算。")
+
+    with st.expander("标准答案现在有哪几条？我要自己加、自己删"):
+        _gl = store.list_gold() if hasattr(store, "list_gold") else []
+        _titles = {d["doc_id"]: (d.get("title_zh") or d.get("title") or d["doc_id"])
+                   for d in store.list_literature()}
+        st.caption(f"库里人工标了 **{len(_gl)} 条**。有库里的就用库里的；库里一条都没有，"
+                   f"评测自动退回 data/gold_triples.csv 里那 12 条老答案。")
+        if _gl:
+            st.dataframe(
+                [{"文献": (_titles.get(g["doc_id"]) or g["doc_id"])[:40],
+                  "主语": g["s_name"], "关系": ontology.REL_LABEL.get(g["rel"], g["rel"]),
+                  "宾语": g["o_name"],
+                  "算不算对": {1: "该抽到", 0: "不该抽", 2: "边界不计分"}.get(int(g["gold"]), "?"),
+                  "备注": (g.get("note") or "")[:40]}
+                 for g in _gl],
+                use_container_width=True, hide_index=True,
+                height=min(360, 60 + 35 * len(_gl)))
+            _lab = {g["gold_id"]: f"{g['s_name']} —{ontology.REL_LABEL.get(g['rel'], g['rel'])}→ "
+                                f"{g['o_name']}｜{_titles.get(g['doc_id'], '')[:20]}"
+                    for g in _gl}
+            _dsel = st.multiselect("要删哪几条", list(_lab), format_func=lambda k: _lab.get(k, k))
+            if st.button(f"删掉勾中的 {len(_dsel)} 条", disabled=not _dsel):
+                store.delete_gold(_dsel)
+                flush_store()
+                st.rerun()
+        _docs = [x for x in store.list_literature()
+                 if x.get("verify_status") in ("verified", "user_uploaded")]
+        if _docs:
+            with st.form("add_gold_form"):
+                st.markdown("**手工补一条**（系统漏抽的结论，你照着原文补进去）")
+                _d = st.selectbox("哪一篇", [x["doc_id"] for x in _docs],
+                                  format_func=lambda k: (_titles.get(k) or k)[:60])
+                _c1, _c2, _c3 = st.columns(3)
+                _s = _c1.text_input("主语", placeholder="海南长臂猿")
+                _r = _c2.selectbox("关系", list(ontology.RELATIONS),
+                                   format_func=lambda k: ontology.REL_LABEL.get(k, k))
+                _o = _c3.text_input("宾语", placeholder="霸王岭")
+                _v = st.radio("这条算不算该抽到", ["该抽到（算对）", "不该抽（抽了就算多抽）"],
+                              horizontal=True)
+                _note = st.text_input("依据的原文句子（必填，方便别人复核）")
+                if st.form_submit_button("存进标准答案"):
+                    if not (_s.strip() and _o.strip() and _note.strip()):
+                        st.error("主语、宾语、依据原句都要填。")
+                    else:
+                        store.add_gold({"doc_id": _d, "s_name": _s.strip(), "rel": _r,
+                                        "o_name": _o.strip(),
+                                        "gold": 1 if _v.startswith("该抽到") else 0,
+                                        "note": _note.strip()})
+                        flush_store()
+                        st.success("存进去了，点上面的「运行评测」按新答案重算。")
 
     st.divider()
     st.subheader("二、会不会乱花钱（用两条假数据考它，不花模型费用）")

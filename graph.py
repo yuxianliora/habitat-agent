@@ -57,6 +57,9 @@ CREATE TABLE IF NOT EXISTS checkpoint(
 CREATE TABLE IF NOT EXISTS expert_edit(
   edit_id TEXT PRIMARY KEY, claim_id TEXT, reviewer TEXT, action TEXT,
   old_value TEXT, new_value TEXT, reason TEXT, ts TEXT);
+CREATE TABLE IF NOT EXISTS gold(
+  gold_id TEXT PRIMARY KEY, doc_id TEXT, s_name TEXT, rel TEXT, o_name TEXT,
+  gold INTEGER, note TEXT, created_at TEXT);
 CREATE INDEX IF NOT EXISTS idx_claim_status ON claim(review_status);
 CREATE INDEX IF NOT EXISTS idx_claim_run ON claim(run_id);
 """
@@ -426,6 +429,36 @@ class SQLiteStore:
         with self._conn() as c:
             return [dict(r) for r in c.execute(
                 "SELECT * FROM expert_edit ORDER BY ts DESC").fetchall()]
+
+    # ------------------------------------------------------------ 人工标准答案
+    def add_gold(self, row: dict) -> str:
+        """往人工标准答案里加一条：同一篇 + 同一主语关系宾语只留一条（重复即覆盖）。"""
+        gid = _norm("gold", row["doc_id"], row["s_name"], row["rel"], row["o_name"])
+        with self._conn() as c:
+            c.execute("""INSERT OR REPLACE INTO gold(gold_id,doc_id,s_name,rel,o_name,
+                         gold,note,created_at) VALUES(?,?,?,?,?,?,?,?)""",
+                      (gid, row["doc_id"], row["s_name"], row["rel"], row["o_name"],
+                       int(row.get("gold", 1)), row.get("note") or "", _now()))
+        return gid
+
+    def list_gold(self) -> list[dict]:
+        with self._conn() as c:
+            return [dict(r) for r in c.execute(
+                "SELECT * FROM gold ORDER BY doc_id, s_name").fetchall()]
+
+    def delete_gold(self, gold_ids: list[str]) -> int:
+        ids = list(gold_ids or [])
+        if not ids:
+            return 0
+        with self._conn() as c:
+            q = ",".join("?" * len(ids))
+            cur = c.execute(f"DELETE FROM gold WHERE gold_id IN ({q})", ids)
+            return cur.rowcount
+
+    def clear_gold(self) -> int:
+        with self._conn() as c:
+            cur = c.execute("DELETE FROM gold")
+            return cur.rowcount
 
     def stats(self) -> dict:
         with self._conn() as c:

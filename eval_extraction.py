@@ -30,9 +30,31 @@ def load_gold(path: pathlib.Path = GOLD) -> dict[str, dict]:
     return rows
 
 
+def load_gold_store(store) -> dict[str, dict]:
+    """从库里读人工标注的标准答案（网页上标的那份），按文献 DOI 归组。
+    网页标注比 CSV 优先：谁的库谁说了算；库里一条都没有才退回 CSV。"""
+    rows: dict[str, dict] = {}
+    lit = {d["doc_id"]: d for d in store.list_literature()}
+    for g in store.list_gold():
+        doi = ((lit.get(g.get("doc_id")) or {}).get("doi") or "").strip()
+        if not doi:
+            continue
+        key = (g["s_name"], g["rel"], g["o_name"])
+        rows.setdefault(doi, {"pos": set(), "neg": set(), "neutral": set(), "notes": {}})
+        v = int(g.get("gold") if g.get("gold") is not None else 1)
+        bucket = "pos" if v == 1 else ("neutral" if v == 2 else "neg")
+        rows[doi][bucket].add(key)
+        rows[doi]["notes"][key] = (g.get("note") or "")
+    return rows
+
+
 def evaluate(store=None, run_id: str | None = None, verbose: bool = True) -> dict:
     store = store or graph.get_store()
-    gold = load_gold()
+    gold = load_gold_store(store)
+    src = "库里人工标注的基准集"
+    if not gold:
+        gold = load_gold()
+        src = "data/gold_triples.csv"
     docs = {d["doi"]: d for d in store.list_literature() if d.get("doi") in gold}
 
     # 不指定运行编号时，只评测最近一次抽取，避免同一篇文献的历史结果叠加进来把指标搅乱
@@ -85,14 +107,15 @@ def evaluate(store=None, run_id: str | None = None, verbose: bool = True) -> dic
     qrate = quote_ok / (quote_ok + quote_bad) if quote_ok + quote_bad else 0.0
 
     if verbose:
-        print(f"基准集：{GOLD.name}，覆盖 {len(gold)} 篇文献")
+        print(f"基准集来源：{src}，覆盖 {len(gold)} 篇文献")
         print(f"命中 {tp} 条，错抽 {fp} 条，漏抽 {fn} 条，反例正确排除 {tn} 条")
         print(f"准确率 {precision:.3f}｜召回率 {recall:.3f}｜F1 {f1:.3f}")
         print(f"引文可定位率 {qrate * 100:.1f}%（{quote_ok} 通过 / {quote_bad} 无法定位）")
         for d in details:
             print("  " + d)
     return {"tp": tp, "fp": fp, "fn": fn, "tn": tn,
-            "precision": precision, "recall": recall, "f1": f1, "quote_rate": qrate}
+            "precision": precision, "recall": recall, "f1": f1, "quote_rate": qrate,
+            "source": src, "n_docs": len(gold)}
 
 
 if __name__ == "__main__":

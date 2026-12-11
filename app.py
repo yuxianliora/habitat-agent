@@ -1288,10 +1288,12 @@ elif page == "图谱审核":
                    "expert_approved": "已确认", "expert_rejected": "已作废"}
     if not claims:
         st.success("没有待确认的证据。")
+    _LV = {"L1": "很稳", "L2": "含糊", "reject": "废"}
     for c in claims[:80]:
         title = f"{c['s_name']} —{ontology.REL_LABEL.get(c['rel'], c['rel'])}→ {c['o_name']}"
         _st = STATUS_TEXT.get(c["review_status"], c["review_status"])
-        with st.expander(f"{title}　置信度 {c['confidence']}　{c['evidence_level']}　{_st}"):
+        _lvw = _LV.get(c.get("evidence_level"), c.get("evidence_level") or "")
+        with st.expander(f"{title}　机器把握 {c['confidence']}　{_lvw}　{_st}"):
             lit = store.get_literature(c.get("doc_id", "")) or {}
             st.markdown(f"**来源**：{lit.get('title') or '未知'}　第 {c.get('page')} 页")
             st.markdown(f"**原文**：「{c.get('quote')}」")
@@ -1490,7 +1492,8 @@ elif page == "问图谱":
                         for f in r["facts"]:
                             tag = "　`待确认未确认`" if f["status"] == "pending" else ""
                             st.markdown(f"**[{f['no']}] {f['s']} —{f['rel_label']}→ {f['o']}**"
-                                        f"　置信度 {f['conf']}　{f['level']}{tag}")
+                                        f"　机器把握 {f['conf']}　"
+                                        f"{ {'L1': '很稳', 'L2': '含糊', 'reject': '废'}.get(f['level'], f['level']) }{tag}")
                             if f.get("doc_title"):
                                 st.caption("来源：" + f["doc_title"])
                             if f.get("quote"):

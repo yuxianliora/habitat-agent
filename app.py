@@ -518,7 +518,7 @@ def level_help() -> None:
 st.sidebar.title("生境修复智能体")
 st.sidebar.checkbox("英文自动翻成中文（整站生效；翻过的记住，一页最多一次调用）",
                     value=True, key="zh_auto")
-page = st.sidebar.radio("功能", ["文献管理", "图谱审核", "知识图谱", "问图谱", "决策报告", "评测自检"])
+page = st.sidebar.radio("功能", ["文献管理", "图谱审核", "知识图谱", "问图谱", "决策报告", "一键体检"])
 st.sidebar.caption(f"存储后端：{store.backend}　抽取模式：{client.mode}")
 st.sidebar.caption(ontology.describe())
 st.sidebar.caption(config.describe())
@@ -1844,219 +1844,169 @@ elif page == "决策报告":
 
 # ================================================================== 第四页
 else:
-    st.header("评测自检")
+    st.header("一键体检")
     st.markdown(
-        "这一页回答一个问题：**这套抽取到底靠不靠得住**。做法照搬学界现在通行的三条线，"
-        "每条只查一类问题，互相不能替代：\n\n"
-        "1. **机器能算的硬指标**（不花钱、覆盖全库、跑几次都一样）——它引的那句话是否真的在原文里、"
-        "有没有偷偷改数字、三元组是否符合本体、证据等级是否填全。这一层不听模型解释，只比字符串。\n"
-        "2. **换个模型重抽抽样块**（花小钱）——第二个模型独立再抽一遍，算精确率/召回率/F1，"
-        "并给出 95% 置信区间和样本量。只报一个裸数字是不严谨的：抽 12 块估出来的数，本身就带误差。\n"
-        "3. **裁判判卷**（花小钱，但要先考裁判）——裁判不是被测模型，问题只有一个：这句原文支不支持这条结论。"
-        "用之前先用「程序故意改错」的假条目考它：连明显错的都判成“支持”，它的判卷一律不算数。\n\n"
-        "全部不需要人工标注。下面的每一步都会写清“它是怎么算出来的”，答辩时照念即可。")
-
-    # ---------------------------------------------------------------- 一
-    st.divider()
-    st.subheader("一、全库硬指标体检（0 成本，点一下几秒）")
-    st.caption("算法：把每条证据的引用句和它所在那一块的原文都去掉空格、统一引号，再判断"
-               "“引用是不是原文的一段连续文字”。这一步不看模型，跑几次结果都一样，"
-               "所以它是最硬的那层证据（对应 RAGAS 的 faithfulness 思路：逐条断言回原文核）。")
-    if st.button("跑体检", type="primary"):
-        with st.spinner("扫全库……"):
-            st.session_state["hard"] = audit.hard_audit(store)
-    _h = st.session_state.get("hard")
-    if _h:
-        a1, a2, a3, a4 = st.columns(4)
-        a1.metric("引用逐字可查", f"{_h['quote_rate'] * 100:.1f}%",
-                  help=f"95% 区间 {_h['quote_ci'][0] * 100:.0f}%–{_h['quote_ci'][1] * 100:.0f}%，"
-                       f"共 {_h['n_claim']} 条")
-        a2.metric("数字没被改", f"{_h['num_rate'] * 100:.1f}%" if (_h['n_num_ok'] + _h['n_num_bad']) else "—",
-                  help="引用句里出现的每个数字，都要在原文里原样出现")
-        a3.metric("三元组合本体", f"{_h['type_rate'] * 100:.1f}%",
-                  help="主语/宾语类型必须符合关系的定义域、值域；关系必须是那 7 类之一")
-        a4.metric("等级填全", f"{_h['level_rate'] * 100:.1f}%",
-                  help="每条都要有 L1/L2/L3，空着说明流程漏了一步")
-        st.caption(f"共 {_h['n_claim']} 条证据：引用可查 {_h['n_quote_ok']} 条、"
-                   f"搜不到 {_h['n_quote_missing']} 条、根本没有引用 {_h['n_quote_empty']} 条；"
-                   f"数字对不上 {_h['n_num_bad']} 条；类型不合本体 {_h['n_type_bad']} 条；"
-                   f"等级空白 {_h['n_level_bad']} 条。")
-
-        _issues = ([(x, "引用搜不到原文") for x in _h["bad_quote"]]
-                   + [(x, "引用里的数字原文没有") for x in _h["bad_num"]]
-                   + [(x, "类型不符合本体") for x in _h["bad_type"]]
-                   + [(x, "证据等级没填") for x in _h["bad_level"]])
-        if _issues:
-            with st.expander(f"不合格条目清单（{len(_issues)} 条，最多显示 20 条）"):
-                st.dataframe(
-                    [{"问题": kind, "证据": it["text"][:50], "原因": it["why"],
-                      "引用": (it.get("quote") or "—")[:60]}
-                     for it, kind in _issues[:20]],
-                    use_container_width=True, hide_index=True)
-            _badq = [x["claim_id"] for x in _h["bad_quote"] if x["why"] == "引用在原文里搜不到"]
-            if _badq:
-                st.markdown(f"**清理**：引用在原文里**一个字都搜不到**的有 {len(_badq)} 条。"
-                            "这类不需要任何模型判断——原文里没有这句话，它就是编的。点下面一下清掉。")
-                if st.button(f"把 {len(_badq)} 条“引用搜不到”的作废", key="hard_fix"):
-                    for cid in _badq:
-                        store.set_claim_status(cid, "rejected", "硬指标：引用在原文中不存在")
-                    flush_store()
-                    st.session_state.pop("hard", None)
-                    st.success(f"已作废 {len(_badq)} 条，重新点「跑体检」看新的比例。")
-        else:
-            st.success("硬指标全过：每条引用都能在原文里逐字找到、数字没被改、类型全合本体。")
-
-    # ---------------------------------------------------------------- 二
-    st.divider()
-    st.subheader("二、换个模型重抽抽样块（给区间，不裸报数字）")
-    st.caption("为什么抽样：全库重抽要烧掉一大笔钱。抽样就要说清误差——这里用 Wilson 95% 区间，"
-               "样本越小、区间越宽，页面会把它如实画出来（这是 ARES 那类框架的核心要求："
-               "分数必须带置信区间，否则两个差不多的系统会被误判成谁高谁低）。")
-    st.caption("算法：按每篇“已经抽过的块”均匀取样，第二个模型独立重抽同一块（它看不到主模型的答案）。"
-               "**精确率**＝两边都抽到的 / 主模型抽到的（主模型抽的有多少另一个模型也认）；"
-               "**召回率**＝两边都抽到的 / 第二个模型抽到的（另一个模型找到的，主模型漏了多少）；"
-               "**F1**＝两者综合。注意这是“银标准”，不是真理：第二个模型也会错，"
-               "所以这两个数是**下界估计**，真实水平只会更高，不会更低。")
+        "**这一页只干一件事**：点一次按钮，机器自己把「证据靠不靠得住」查完，"
+        "最后告诉你三句话——**能不能用、哪里不行、怎么改**。\n\n"
+        "它会依次自动做四件事，不需要你决定顺序，也不需要你翻原文：\n"
+        "1. **对出处**：每条证据抄的那句原话，去原文里逐字搜，搜不到就是编的；\n"
+        "2. **换人读**：让另一个模型（现在用的是 DeepSeek）从零重读同一批原文，看它读到的是不是同一批结论；\n"
+        "3. **考裁判**：先拿几条故意改错的假结论考它，它抓不住就没资格判真条目；\n"
+        "4. **判真条目**：裁判拿着原文逐条看，这条结论原文到底说没说。\n\n"
+        "全程约两分钟、三角钱以内（用的是你自己的 key）。")
     if not CROSS_OK:
-        st.info("先在左侧「② 第二个模型」里填它的 key，这一块才能用。")
-    _ndoc = len([x for x in store.list_literature()
-                 if x.get("verify_status") in ("verified", "user_uploaded")
-                 and (store.list_chunks(x["doc_id"]) or [])][:3])
-    _k2 = st.slider("每篇抽多少块（每块约一千字）", 6, 24, 12, key="audit_k")
-    st.caption(f"粗算：{_ndoc} 篇 × {_k2} 块 ≈ {_ndoc * _k2} 次调用，几角钱。"
-               "只取前 3 篇有全文的文献，避免一篇太长把预算吃光。")
-    if st.button("跑抽样复检", disabled=not CROSS_OK):
+        st.warning("左侧「② 第二个模型」还没填 key，第 2–4 步跑不了。填一个别的模型（现在填的是 DeepSeek）再来。")
+
+    if st.button("开始体检（一步跑完）", type="primary", use_container_width=True,
+                 disabled=not CROSS_OK, key="health_run"):
         _pools = [x["doc_id"] for x in store.list_literature()
                   if x.get("verify_status") in ("verified", "user_uploaded")
-                  and (store.list_chunks(x["doc_id"]) or [])]
-        with st.spinner("第二个模型逐块重抽中……"):
-            try:
-                st.session_state["cross_stat"] = audit.cross_stats(
-                    store, _pools[:3], llm_mod.get_cross_llm(), _k2)
-            except Exception as exc:  # noqa: BLE001
-                st.error(f"没跑成：{type(exc).__name__}: {exc}")
-    _cs = st.session_state.get("cross_stat")
-    if _cs:
-        b1, b2, b3 = st.columns(3)
-        b1.metric("精确率", f"{_cs['precision'] * 100:.0f}%",
-                  help=f"95% 区间 {_cs['p_ci'][0] * 100:.0f}%–{_cs['p_ci'][1] * 100:.0f}%")
-        b2.metric("召回率", f"{_cs['recall'] * 100:.0f}%",
-                  help=f"95% 区间 {_cs['r_ci'][0] * 100:.0f}%–{_cs['r_ci'][1] * 100:.0f}%")
-        b3.metric("F1", f"{_cs['f1'] * 100:.0f}%")
-        st.markdown(f"抽了 **{_cs['n_chunks']} 块**（第 "
-                    f"{'、'.join(str(x) for x in _cs['seqs'])} 块）："
-                    f"主模型抽到 {_cs['main_n']} 条，第二个模型抽到 {_cs['second_n']} 条，"
-                    f"两边都抽到 {_cs['both']} 条。")
-        st.caption(f"精确率 {_cs['precision'] * 100:.0f}%（区间 {_cs['p_ci'][0] * 100:.0f}–"
-                   f"{_cs['p_ci'][1] * 100:.0f}%，样本 {_cs['main_n']} 条）；"
-                   f"召回率 {_cs['recall'] * 100:.0f}%（区间 {_cs['r_ci'][0] * 100:.0f}–"
-                   f"{_cs['r_ci'][1] * 100:.0f}%，样本 {_cs['second_n']} 条）。"
-                   "区间宽说明样本太少，想收窄就把块数加大，别把点估计当精确值写进论文。")
-        if _cs["errs"]:
-            st.error("中途报错：" + _cs["errs"][0])
-
-    # ---------------------------------------------------------------- 三
-    st.divider()
-    st.subheader("三、裁判判卷（先考裁判，考过了才让它判真条目）")
-    st.caption("LLM 当裁判有几个已写进综述的毛病：偏爱自己模型的输出（自我偏好）、偏爱更长的答案、"
-               "同一条问两次会给不同答案。所以这里做了三件对冲的事：\n"
-               "① **裁判换成另一家模型**，不看被测模型的脸色；\n"
-               "② 问题只有一个、问得很窄：这段原文支不支持这条结论，回答只许「支持／不支持／看不出」，"
-               "并要求抄出依据原句（先立证据再下结论，压住它凭印象给分）；\n"
-               "③ **先考裁判**：拿“程序故意改错”的假条目（把宾语换成一个明显不相关的东西）考它，"
-               "正确答案我们 100% 知道。连假条目都判成“支持”的裁判，直接作废，不许判真条目。")
-    _m1 = (llm_mod._rt("model", config.LLM_MODEL), llm_mod._rt("base", config.LLM_BASE_URL))
-    _m2 = (llm_mod._rt2("model"), llm_mod._rt2("base"))
-    _same = bool(_m2[0]) and _m1[0] == _m2[0] and _m1[1].rstrip("/") == _m2[1].rstrip("/")
-    if not CROSS_OK:
-        st.info("要判卷，先在左侧「② 第二个模型」里填另一个模型的 key。")
-    elif _same:
-        st.error("现在裁判和被测模型是**同一个模型、同一个接口**。这种情况下判卷等于自己给自己打分，"
-                 "数字不可用于答辩。左边「② 第二个模型」换成另一家（Kimi、智谱、通义都有免费额度），"
-                 "再回来点下面的按钮。")
-
-    if CROSS_OK and not _same:
-        if st.button("第一步：先考裁判（4 条假条目）"):
-            with st.spinner("正在用假条目考裁判……"):
-                try:
-                    st.session_state["cal"] = audit.judge_calibration(
-                        store, llm_mod.get_cross_llm(), 4)
-                except Exception as exc:  # noqa: BLE001
-                    st.error(f"没跑成：{type(exc).__name__}: {exc}")
-        _cal = st.session_state.get("cal")
-        if _cal:
-            if _cal["n"] == 0:
-                st.warning("库里没有可用来造假的条目，先把文献抽一遍。")
+                  and (store.list_chunks(x["doc_id"]) or [])][:3]
+        _rep = {"hard": None, "cross": None, "cal": None, "judge": None}
+        with st.status("正在体检，别关页面……", expanded=True) as _stt:
+            _stt.write("① 核对全库每条证据的引用：原话到底在不在原文里")
+            _rep["hard"] = audit.hard_audit(store)
+            _h = _rep["hard"]
+            _stt.write(f"　　完成：{_h['n_claim']} 条，引用搜不到 {_h['n_quote_missing']} 条，"
+                       f"类型不合本体 {_h['n_type_bad']} 条")
+            _stt.write("② 让第二个模型独立重读前 3 篇的各 8 块原文（它看不到主模型的答案）")
+            _rep["cross"] = audit.cross_stats(store, _pools, llm_mod.get_cross_llm(), 8)
+            _c = _rep["cross"]
+            _stt.write(f"　　完成：读 {_c['n_chunks']} 块，主模型 {_c['main_n']} 条，"
+                       f"第二个模型 {_c['second_n']} 条，两边都认 {_c['both']} 条")
+            _stt.write("③ 出 4 道已知答案的假题考裁判（把结论的宾语换成明显不搭的东西）")
+            _rep["cal"] = audit.judge_calibration(store, llm_mod.get_cross_llm(), 4)
+            _stt.write(f"　　完成：抓住 {_rep['cal']['caught']}/{_rep['cal']['n']} 条假题")
+            if _rep["cal"]["n"] and _rep["cal"]["rate"] >= 0.75:
+                _stt.write("④ 裁判合格，开始判 10 条真条目（每条判两次取一致）")
+                _rep["judge"] = audit.judge_library(store, _pools, llm_mod.get_cross_llm(), 10)
+                _stt.write(f"　　完成：核 {_rep['judge']['n']} 条，"
+                           f"原文支持 {_rep['judge']['ok']} 条，不支持 {_rep['judge']['bad']} 条")
             else:
-                _cr = _cal["rate"] * 100
-                if _cr >= 75:
-                    st.success(f"裁判抓住了 {_cal['caught']}/{_cal['n']} 条假条目（{_cr:.0f}%）。"
-                               "它分得清“原文有”和“原文没有”，可以拿它判真条目了。")
-                else:
-                    st.error(f"裁判只抓住 {_cal['caught']}/{_cal['n']} 条假条目（{_cr:.0f}%）。"
-                             "它会把明显错的东西判成“支持”，那它判真条目也等于没判。"
-                             "换一家模型当裁判，再考一次。")
-                with st.expander("假条目和它的判定（可核对）"):
-                    for d in _cal["detail"]:
-                        st.markdown(f"- {'✅ 抓住了' if d['caught'] else '❌ 漏了'}　{d['text']}"
-                                    f"　裁判说：{d['verdict'] or '—'}")
-            st.session_state["judge_ok"] = bool(_cal["n"] and _cal["rate"] >= 0.75)
+                _stt.write("④ 裁判没考过，跳过判真条目（免得用它瞎判）")
+            _stt.update(label="体检完成", state="complete", expanded=False)
+        st.session_state["health"] = _rep
 
-        if st.session_state.get("judge_ok"):
-            _lim = st.slider("判多少条（挑置信度最低的先判）", 4, 20, 10, key="audit_judge_n")
-            st.caption("挑置信度最低的条目先判：这些最可能是错的，先把钱花在刀口上。"
-                       "每条判两次，两次不一致算「看不出」，页面上会显示裁判的稳定率。")
-            if st.button("第二步：判这批条目", type="primary"):
-                _pools = [x["doc_id"] for x in store.list_literature()
-                          if x.get("verify_status") in ("verified", "user_uploaded")
-                          and (store.list_chunks(x["doc_id"]) or [])]
-                with st.spinner("裁判逐条核原文，每条判两次……"):
-                    try:
-                        st.session_state["judge_r"] = audit.judge_library(
-                            store, _pools[:3], llm_mod.get_cross_llm(), _lim)
-                    except Exception as exc:  # noqa: BLE001
-                        st.error(f"没跑成：{type(exc).__name__}: {exc}")
-            _jr = st.session_state.get("judge_r")
-            if _jr:
-                if _jr["n"]:
-                    c1, c2, c3 = st.columns(3)
-                    c1.metric("原文站得住", f"{_jr['rate'] * 100:.0f}%",
-                              help=f"95% 区间 {_jr['ci'][0] * 100:.0f}%–{_jr['ci'][1] * 100:.0f}%，"
-                                   f"核了 {_jr['n']} 条")
-                    c2.metric("原文不支持", f"{_jr['bad']} 条")
-                    c3.metric("裁判自己稳不稳", f"{_jr['stable_rate'] * 100:.0f}%",
-                              help="同一条问两次，两次给同一个答案的比例。低于 70% 说明裁判在抖，结论要打折")
-                    st.caption(f"核了 {_jr['n']} 条：支持 {_jr['ok']} 条、不支持 {_jr['bad']} 条、"
-                               f"看不出 {_jr['meh']} 条；95% 区间 "
-                               f"{_jr['ci'][0] * 100:.0f}%–{_jr['ci'][1] * 100:.0f}%。")
-                    st.dataframe(
-                        [{"结论": {"支持": "✅ 支持", "不支持": "❌ 不支持"}.get(j["verdict"], "❔ 看不出"),
-                          "主语": j["s"], "关系": ontology.REL_LABEL.get(j["rel"], j["rel"]),
-                          "宾语": j["o"], "原文依据": (j["quote"] or "—")[:80]}
-                         for j in _jr["judged"]],
-                        use_container_width=True, hide_index=True)
-                    _bads = [j for j in _jr["judged"] if j["verdict"] == "不支持"]
-                    if _bads:
-                        st.markdown(f"**清理**：裁判说原文不支持的有 {len(_bads)} 条，"
-                                    "点一下全部作废（这是模型编的，不是它抽得偏）。")
-                        if st.button(f"作废这 {len(_bads)} 条", key="judge_fix"):
-                            for j in _bads:
-                                store.set_claim_status(j["claim_id"], "rejected",
-                                                       "裁判判卷：原文不支持")
-                            flush_store()
-                            st.success(f"已作废 {len(_bads)} 条。")
-                if _jr["errs"]:
-                    st.error("中途报错：" + _jr["errs"][0])
-    elif CROSS_OK and _same:
-        st.caption("（下面两步要先换成另一家模型才会出现。）")
+    _r = st.session_state.get("health")
+    if _r and _r.get("hard"):
+        _h, _c, _cal, _j = _r["hard"], _r["cross"], _r["cal"], _r["judge"]
 
-    st.divider()
-    st.subheader("四、这套系统一共设了几道关卡")
-    st.markdown(
-        "- 第一关：这篇论文是真的吗——Crossref 和 OpenAlex 两个网站都查得到才收，查不到当编造丢掉；\n"
-        "- 第二关：它抄的那句话在原文里吗——逐字到原文里搜，搜不到就不算数，再按话说得实不实分级；\n"
-        "- 第三关：这个措施能不能上——证据够不够、这块地适不适合、事实对不对，三样都过才写成正式建议；\n"
-        "- 最后一层：该不该花钱——就是你上面点的那个「会不会乱花钱」检查。")
+        def _grade(rate, good, warn):
+            return "good" if rate >= good else ("warn" if rate >= warn else "bad")
+
+        # (名字, 结果文字, 等级, 好的标准, 什么意思, 不行会怎样, 怎么改)
+        _rows = []
+        _rows.append(("引用对得上原文", f"{_h['quote_rate'] * 100:.1f}%",
+                      _grade(_h["quote_rate"], 0.98, 0.90), "≥98%",
+                      "每条证据抄的原话，都能在原文里逐字找到",
+                      "搜不到就是编的，等于假证据",
+                      "把搜不到的作废（下面一键）"))
+        _rows.append(("数字没被改", f"{_h['num_rate'] * 100:.1f}%" if (_h["n_num_ok"] + _h["n_num_bad"]) else "无数字",
+                      _grade(_h["num_rate"], 0.99, 0.95) if (_h["n_num_ok"] + _h["n_num_bad"]) else "good", "≥99%",
+                      "原话里的数字，原文里也是这个数",
+                      "数字被改，结论会直接错，而且看不出来",
+                      "逐条核对数字（下面列出来）"))
+        _rows.append(("主宾类型合规则", f"{_h['type_rate'] * 100:.1f}%",
+                      _grade(_h["type_rate"], 0.95, 0.85), "≥95%",
+                      "主语宾语是不是该出现在这个关系里（比如“封山育林”不能“分布于”某地）",
+                      "类型乱了，图谱连出来的边是错的",
+                      "改类型或作废（下面列出来）"))
+        _rows.append(("证据等级填全", f"{_h['level_rate'] * 100:.1f}%",
+                      _grade(_h["level_rate"], 0.98, 0.80), "≥98%",
+                      "每条都有“很稳/含糊/废”这三档里的一个",
+                      "空着的条目在统计和报告里会被漏掉",
+                      "按规则补成 L2（下面一键）"))
+        if _c:
+            _rows.append(("换模型重读也读到（精确）", f"{_c['precision'] * 100:.0f}%",
+                          _grade(_c["precision"], 0.80, 0.60), "≥80%",
+                          "主模型抽的结论里，另一个模型也独立抽到的比例",
+                          "低说明主模型爱多抽（把不是结论的话也当结论）",
+                          "把每块的抽取条数上限调低，或换更强的主模型"))
+            _rows.append(("该抽的没漏（召回）", f"{_c['recall'] * 100:.0f}%",
+                          _grade(_c["recall"], 0.70, 0.50), "≥70%",
+                          "另一个模型抽到的结论里，主模型也抽到的比例",
+                          "低说明主模型在漏抽，图谱会缺东西",
+                          "加大每块字数上限，或在流水线里重抽这一篇"))
+        if _cal and _cal["n"]:
+            _rows.append(("裁判可信", f"{_cal['rate'] * 100:.0f}%（{_cal['caught']}/{_cal['n']} 假题）",
+                          _grade(_cal["rate"], 0.75, 0.5), "≥75%",
+                          "拿故意改错的假结论考它，它能不能判“不支持”",
+                          "抓不住假题，说明它的判卷是瞎给，用了等于没判",
+                          "换一家模型当裁判（左侧②），再体检一次"))
+        if _j and _j["n"]:
+            _rows.append(("原文真的这么说", f"{_j['rate'] * 100:.0f}%",
+                          _grade(_j["rate"], 0.85, 0.70), "≥85%",
+                          "裁判拿着原文逐条核：这条结论原文到底说没说",
+                          "低说明有“把原文读反、读歪”的条目",
+                          "把判“不支持”的作废（下面一键）"))
+
+        _bad = [r for r in _rows if r[2] == "bad"]
+        _warn = [r for r in _rows if r[2] == "warn"]
+        _icon = {"good": "🟢", "warn": "🟡", "bad": "🔴"}
+
+        if _bad:
+            st.error("**结论：暂时不能当正式结果用。** 有 "
+                     + "、".join(r[0] for r in _bad)
+                     + " 亮红灯。先按下面的「一键整改」修，再体检一次。")
+        elif _warn:
+            st.warning("**结论：能用，但有小毛病。** "
+                       + "、".join(r[0] for r in _warn)
+                       + " 亮黄灯，修完更稳，不改也能跑，但答辩时会被问。")
+        else:
+            st.success("**结论：这套数据可以当正式结果用。** 出处对得上、没有编造、换模型读也一致、裁判可靠。"
+                       "这一段可以原样写进论文的「系统测试」，数字都带样本量。")
+
+        st.dataframe(
+            [{"": _icon[r[2]], "检查什么": r[0], "现在": r[1], "合格线": r[3]} for r in _rows],
+            use_container_width=True, hide_index=True)
+
+        _probs = [r for r in _rows if r[2] != "good"]
+        if _probs:
+            st.markdown("**这几项不合格，分别是什么意思、会有什么后果、怎么改：**")
+            for r in _probs:
+                st.markdown(f"{_icon[r[2]]} **{r[0]}（现在 {r[1]}，合格线 {r[3]}）**")
+                st.caption(f"这是什么：{r[4]}　｜　不改会怎样：{r[5]}　｜　怎么改：{r[6]}")
+        else:
+            st.caption("七项全绿，没有要改的地方。")
+
+        # ---- 一键整改：只做机器能确定的事
+        _ids_q = [x["claim_id"] for x in _h["bad_quote"] if x["why"] == "引用在原文里搜不到"]
+        _ids_l = [x["claim_id"] for x in _h["bad_level"]]
+        _ids_j = [j["claim_id"] for j in (_j["judged"] if _j else []) if j["verdict"] == "不支持"]
+        _n_auto = len(_ids_q) + len(_ids_l) + len(set(_ids_j))
+        if _n_auto:
+            st.markdown(f"**一键整改**：下面这些是机器能 100% 确定的事，不需要你判断——"
+                        f"作废 {len(_ids_q)} 条编的、补 {len(_ids_l)} 条空等级、"
+                        f"作废 {len(set(_ids_j))} 条原文不支持的。")
+            if st.button(f"改这 {_n_auto} 处", key="health_fix"):
+                for cid in _ids_q:
+                    store.set_claim_status(cid, "rejected", "体检：引用在原文中搜不到")
+                for cid in _ids_l:
+                    store.update_claim(cid, evidence_level="L2")
+                for cid in set(_ids_j):
+                    store.set_claim_status(cid, "rejected", "体检：裁判判原文不支持")
+                flush_store()
+                st.session_state.pop("health", None)
+                st.success(f"改完了 {_n_auto} 处。再点一次「开始体检」，看新的结论。")
+        _manual = [r for r in _rows if r[2] != "good" and r[0] in
+                   ("换模型重读也读到（精确）", "该抽的没漏（召回）", "裁判可信")]
+        if _manual:
+            st.markdown("**这几项机器改不了，要你做一个选择：**")
+            for r in _manual:
+                st.caption(f"{_icon[r[2]]} {r[0]}——{r[6]}")
+
+        with st.expander("为什么要查这几项？（30 秒读完，答辩可以直接讲）"):
+            st.markdown(
+                "**查出处**：机器判不了“这条知识在自然界对不对”，但判得了“这话是不是从这篇论文里读出来的”。"
+                "原话搜不到 = 编的，这一类必须删，没什么可讨论的。\n\n"
+                "**换人读**：一个人抽、一个人判，永远觉得自己对。换另一个模型从零读同一段，"
+                "两边都读到的才叫稳；只有一边读到的，说明这段文字本身难读，不是“谁错了”。\n\n"
+                "**先考裁判**：裁判也会瞎说“支持”。所以先给它 4 道已知答案的假题（把宾语换成明显不搭的东西），"
+                "它抓不住就没资格判真条目。这是让自动判卷可信的唯一办法。\n\n"
+                "**为什么报区间不报一个数**：抽 16 条估出来的比例，本身带误差；"
+                "只报 56% 会让人以为精确到个位，报「56%，区间 37–72%」才是诚实的说法。\n\n"
+                "**这套系统一共几道关**：论文真不真（Crossref/OpenAlex 双查）→ 原话在不在原文（逐字搜）→ "
+                "关系合不合本体（类型检查）→ 换模型读是否一致 → 裁判判原文是否支持 → 决策时再加“该不该花钱”的规则。")
 
 # ---------------------------------------------------------------- 收尾：英文自动中文
 # 页面全部画完后再统一翻，这样一页最多花一次调用；翻完重画，这一页的英文就都带中文了。

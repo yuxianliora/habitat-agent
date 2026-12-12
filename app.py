@@ -10,6 +10,8 @@ from __future__ import annotations
 import os
 import pathlib
 import time
+import json
+import urllib.parse
 
 import streamlit as st
 from streamlit.components.v1 import html as st_html
@@ -269,13 +271,52 @@ MODEL_PRESETS = {
     "自定义（自己填地址和模型名）": ("", ""),
 }
 
+# ---------------- 记住 key：一台设备记一次，刷新不用重填，换设备要重填
+# 存的是浏览器自己的 cookie（这台电脑、这个浏览器），不是我们服务器。
+# 换个设备、换个浏览器、清掉浏览器数据，cookie 就没了，自然要重填。
+_COOKIE_DAYS = 60
+
+
+def _ck_read(name: str) -> dict:
+    try:
+        raw = (st.context.cookies or {}).get(name) or ""
+    except Exception:  # noqa: BLE001
+        raw = ""
+    if not raw:
+        return {}
+    try:
+        out = json.loads(urllib.parse.unquote(raw))
+        return out if isinstance(out, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _ck_write(name: str, payload: dict | None) -> None:
+    """写/删这台设备上的 cookie。写不进去也不报错，只是下次还得手填。"""
+    if payload is None:
+        js = f"document.cookie='{name}=;max-age=0;path=/';"
+    else:
+        val = urllib.parse.quote(json.dumps(payload, ensure_ascii=False))
+        js = (f"document.cookie='{name}={val};max-age={_COOKIE_DAYS * 86400}"
+              f";path=/;SameSite=Lax';")
+    st_html(f"<script>{js}</script>", height=0)
+
+
 # ---------------- 访客自己的 key：本站不代付模型费用，谁要用谁填
 st.session_state.setdefault("my_base", "https://api.deepseek.com")
 st.session_state.setdefault("my_model", "deepseek-chat")
+_ck = _ck_read("habitat_key")
+if _ck.get("k") and not st.session_state.get("my_key"):
+    st.session_state["my_key"] = _ck["k"]
+    st.session_state["my_base"] = _ck.get("b") or st.session_state["my_base"]
+    st.session_state["my_model"] = _ck.get("m") or st.session_state["my_model"]
+    st.session_state["key_restored"] = True
 with st.sidebar.expander("① 填你自己的大模型 Key（必填，否则不能用）", expanded=True):
     st.caption("这个网站不提供免费模型额度。抽文献、翻译、问图谱，都用你自己选的模型、"
-               "花你自己的钱（几分钱级别）。**只存在你这次浏览会话里**，"
-               "刷新就没了，不写进代码，别人看不到。")
+               "花你自己的钱（几分钱级别）。")
+    st.caption("**这台设备只填一次**：勾了下面那个「记住」，key 就存在你这台电脑的浏览器里，"
+               "刷新、关掉重开都不用再填；换电脑、换浏览器、清浏览器数据才会要你重填。"
+               "不写进代码，也不存在我们服务器上。公用电脑别勾。")
     _mp = st.selectbox("用哪家模型", list(MODEL_PRESETS), index=1, key="my_preset")
     if _mp != st.session_state.get("my_preset_applied") and MODEL_PRESETS[_mp][0]:
         st.session_state["my_base"] = MODEL_PRESETS[_mp][0]
@@ -284,17 +325,28 @@ with st.sidebar.expander("① 填你自己的大模型 Key（必填，否则不�
     st.text_input("API Key", type="password", key="my_key")
     st.text_input("接口地址", key="my_base")
     st.text_input("模型名", key="my_model",
-                  help="豆包方舟要填你的接入点 ID（ep-开头）或模型 ID；DeepSeek 填 deepseek-chat。")
+                  help="豆包方舟填模型 ID（如 doubao-seed-2-1-lite-260915）；DeepSeek 填 deepseek-chat。")
+    st.checkbox("在这台设备上记住（刷新不用重填）", value=True, key="remember_key")
     kc1, kc2 = st.columns(2)
     if kc1.button("用这个 key", use_container_width=True, type="primary"):
         llm_mod.set_runtime(st.session_state.get("my_key", ""),
                             st.session_state.get("my_base", ""),
                             st.session_state.get("my_model", ""))
+        if st.session_state.get("remember_key"):
+            _ck_write("habitat_key", {"k": st.session_state.get("my_key", ""),
+                                      "b": st.session_state.get("my_base", ""),
+                                      "m": st.session_state.get("my_model", "")})
+        else:
+            _ck_write("habitat_key", None)
         st.rerun()
     if kc2.button("清空", use_container_width=True):
         st.session_state["my_key"] = ""
+        st.session_state["key_restored"] = False
         llm_mod.set_runtime("", "", "")
+        _ck_write("habitat_key", None)
         st.rerun()
+    if st.session_state.get("key_restored") and st.session_state.get("my_key"):
+        st.caption("（这台设备上次填过的 key 已自动填好，可以直接用。）")
 
 if st.session_state.get("my_key"):
     llm_mod.set_runtime(st.session_state.get("my_key", ""),
@@ -304,6 +356,11 @@ if st.session_state.get("my_key"):
 # ---------------- 第二个模型：可选，只用来交叉验证“你到底抽得准不准”
 st.session_state.setdefault("cr_base", "https://ark.cn-beijing.volces.com/api/v3")
 st.session_state.setdefault("cr_model", "doubao-seed-2-1-lite-260915")
+_ck2 = _ck_read("habitat_key2")
+if _ck2.get("k") and not st.session_state.get("cr_key"):
+    st.session_state["cr_key"] = _ck2["k"]
+    st.session_state["cr_base"] = _ck2.get("b") or st.session_state["cr_base"]
+    st.session_state["cr_model"] = _ck2.get("m") or st.session_state["cr_model"]
 with st.sidebar.expander("② 第二个模型（可选，用来交叉验证）", expanded=False):
     st.caption("换一个模型独立把原文再抽一遍，两个都抽到的才叫稳。"
                "**这个功能强弱取决于第二个模型本身**：换个更强的模型，分歧指出的地方更有参考价值；"
@@ -316,11 +373,18 @@ with st.sidebar.expander("② 第二个模型（可选，用来交叉验证）",
     st.text_input("第二个模型的 Key", type="password", key="cr_key")
     st.text_input("接口地址", key="cr_base")
     st.text_input("模型名", key="cr_model",
-                  help="豆包方舟填接入点 ID（ep-开头）；OpenAI 填 gpt-4o-mini 这类模型名。")
+                  help="豆包方舟填模型 ID（如 doubao-seed-2-1-lite-260915）；OpenAI 填 gpt-4o-mini 这类名字。")
+    st.checkbox("在这台设备上记住这个 key", value=True, key="remember_key2")
     if st.button("用这个第二个模型", use_container_width=True):
         llm_mod.set_cross(st.session_state.get("cr_key", ""),
                           st.session_state.get("cr_base", ""),
                           st.session_state.get("cr_model", ""))
+        if st.session_state.get("remember_key2"):
+            _ck_write("habitat_key2", {"k": st.session_state.get("cr_key", ""),
+                                       "b": st.session_state.get("cr_base", ""),
+                                       "m": st.session_state.get("cr_model", "")})
+        else:
+            _ck_write("habitat_key2", None)
         st.rerun()
 
 if st.session_state.get("cr_key"):

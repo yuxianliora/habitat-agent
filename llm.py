@@ -228,12 +228,25 @@ def _openai_chat(messages: list[dict], max_tokens: int = 1200, slot: str = "main
         "temperature": config.LLM_TEMPERATURE,
         "max_tokens": max_tokens,
     }
+    # 豆包 Seed 系列默认开着“深度思考”，会把输出预算先花在推理上，
+    # 抽取那种要 JSON 的调用会被截断、结果变空；这里明确关掉。别的厂商不认这个字段，只有方舟才加。
+    if "volces.com" in base:
+        payload["thinking"] = {"type": "disabled"}
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {key}",
     }
-    resp = _post_json(f"{base.rstrip('/')}/chat/completions",
-                      payload, headers, config.LLM_TIMEOUT)
+    try:
+        resp = _post_json(f"{base.rstrip('/')}/chat/completions",
+                          payload, headers, config.LLM_TIMEOUT)
+    except RuntimeError:
+        # 万一这个模型不认 thinking 参数，去掉再试一次，别为一句话让人整个功能用不了
+        if "thinking" in payload:
+            payload.pop("thinking")
+            resp = _post_json(f"{base.rstrip('/')}/chat/completions",
+                              payload, headers, config.LLM_TIMEOUT)
+        else:
+            raise
     usage = resp.get("usage") or {}
     USAGE["calls"] += 1
     USAGE["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)

@@ -59,6 +59,53 @@ def _build_alias_index() -> dict[str, tuple[str, str]]:
     return idx
 
 
+# ---------------------------------------------------------------- 同义组
+# 同一件事的不同叫法：学名/俗名/中英文/缩写。只用于"比较两条是不是同一条"，
+# 不改变库里存的原文写法，也不改图谱节点名。
+# 为什么要它：主模型写 Nomascus hainanus、第二个模型写 Hainan gibbon，
+# 严格按字符串比会判成两条不同的结论，一致率变成 0，看着像两个模型全打架，
+# 其实说的是同一件事。这张表就是"谁和谁是同一个东西"的清单，可以逐行审。
+SYNONYM_GROUPS: list[list[str]] = [
+    ["海南长臂猿", "Nomascus hainanus", "Hainan gibbon", "Hainan black crested gibbon",
+     "Hainan black-crested gibbon", "Hainan gibbon (Nomascus hainanus)"],
+    ["霸王岭", "Bawangling", "Bawangling region", "Bawangling National Nature Reserve"],
+    ["海南热带雨林国家公园", "Hainan Tropical Rainforest National Park",
+     "Hainan Tropical Rainforest National Park (HTRNP)", "Hainan national park"],
+    ["昌江", "Changjiang"], ["白沙", "Baisha"], ["东方", "Dongfang"],
+    ["栖息地", "生境", "habitat", "habitats"], ["生态廊道", "廊道", "corridor", "corridors"],
+    ["生境斑块", "habitat patch", "habitat patches"],
+    ["栖息地破碎化", "生境破碎化", "habitat fragmentation", "habitat loss"],
+    ["食源植物补植", "补植", "food plant supplementation", "food plant planting"],
+    ["封山育林", "forest closure", "forest enclosure"], ["廊道建设", "corridor construction"],
+    ["巡护监测", "巡逻监测", "patrol", "patrolling", "anti-poaching patrol",
+     "law enforcement patrol"], ["盗猎", "poaching", "hunting"],
+    ["放牧", "livestock grazing", "grazing"], ["限制放牧", "grazing restriction",
+     "livestock exclusion", "fencing"],
+    ["郁闭度", "冠层覆盖度", "canopy cover", "canopy density", "canopy openness"],
+    ["食源植物密度", "food plant density"], ["种群数量", "population size"],
+    ["道路建设", "公路", "road construction", "roads"], ["台风", "typhoon", "typhoons"],
+]
+
+
+def _build_syn_index() -> dict[str, str]:
+    idx: dict[str, str] = {}
+    for group in SYNONYM_GROUPS:
+        canon = normalize_name(group[0])
+        for word in group:
+            idx[normalize_name(word)] = canon
+    return idx
+
+
+SYN_INDEX = _build_syn_index()
+
+
+def same_key(name: str) -> str:
+    """比较用的键：把同一个东西的几种叫法压成同一个词。"""
+    key = normalize_name(name)
+    return SYN_INDEX.get(key, key)
+
+
+
 ALIAS_INDEX = _build_alias_index()
 
 

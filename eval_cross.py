@@ -8,6 +8,12 @@
 from __future__ import annotations
 
 import eval_extraction
+import ontology
+
+
+def _key(s: str, rel: str, o: str) -> tuple[str, str, str]:
+    """比较用的三元组：同一实体的学名/俗名/中英文算同一个词，其余照原样。"""
+    return (ontology.same_key(s or ""), (rel or "").strip().upper(), ontology.same_key(o or ""))
 
 
 def _chunks(store, doc_ids: list[str], max_chunks: int) -> list[dict]:
@@ -35,18 +41,24 @@ def cross_check(store, doc_ids: list[str], llm_cross, max_chunks: int = 8) -> di
     chunk_ids = {c["chunk_id"] for c in chunks}
 
     main: set[tuple[str, str, str]] = set()
+    main_raw: dict[tuple[str, str, str], tuple[str, str, str]] = {}
     for d in doc_ids:
         for c in store.list_claims(doc_id=d):
             if c.get("chunk_id") in chunk_ids:
-                main.add((c["s_name"], c["rel"], c["o_name"]))
+                k = _key(c["s_name"], c["rel"], c["o_name"])
+                main.add(k)
+                main_raw.setdefault(k, (c["s_name"], c["rel"], c["o_name"]))
 
     second: set[tuple[str, str, str]] = set()
+    second_raw: dict[tuple[str, str, str], tuple[str, str, str]] = {}
     errs: list[str] = []
     for ch in chunks:
         try:
             for t in llm_cross.extract_triples(ch.get("text") or ""):
                 if t.get("s_name") and t.get("o_name") and t.get("rel"):
-                    second.add((t["s_name"], t["rel"], t["o_name"]))
+                    k = _key(t["s_name"], t["rel"], t["o_name"])
+                    second.add(k)
+                    second_raw.setdefault(k, (t["s_name"], t["rel"], t["o_name"]))
         except Exception as exc:  # noqa: BLE001
             errs.append(f"{type(exc).__name__}: {exc}")
             break
@@ -62,19 +74,34 @@ def cross_check(store, doc_ids: list[str], llm_cross, max_chunks: int = 8) -> di
     lit = {d["doc_id"]: d for d in store.list_literature()}
     pos: set[tuple[str, str, str]] = set()
     neg: set[tuple[str, str, str]] = set()
+    gold_raw: dict[tuple[str, str, str], tuple[str, str, str]] = {}
     for d in doc_ids:
         doi = ((lit.get(d) or {}).get("doi") or "").strip()
         g = gold.get(doi) or {}
-        pos |= set(g.get("pos") or ())
-        neg |= set(g.get("neg") or ())
+        for t in list(g.get("pos") or ()):
+            pos.add(_key(*t))
+            gold_raw[_key(*t)] = t
+        for t in list(g.get("neg") or ()):
+            neg.add(_key(*t))
+            gold_raw[_key(*t)] = t
+
+    def _disp(keys, prefer_main=True):
+        """对外一律显示原文写法（哪个模型写的就显示哪个），比较用归一键。"""
+        out = []
+        for k in keys:
+            t = (main_raw.get(k) if prefer_main else None) or second_raw.get(k) \
+                or main_raw.get(k) or gold_raw.get(k) or k
+            out.append(t)
+        return sorted(out)
 
     return {
         "n_chunks": len(chunks),
         "n_chunk_total": sum(len(store.list_chunks(d) or []) for d in doc_ids),
-        "main": sorted(main), "second": sorted(second),
-        "both": sorted(both), "only_main": sorted(only_main),
-        "only_second": sorted(only_second),
+        "main": _disp(main), "second": _disp(second, False),
+        "both": _disp(both), "only_main": _disp(only_main),
+        "only_second": _disp(only_second, False),
         "agree_rate": rate,
-        "gold_pos": sorted(pos & union), "gold_neg": sorted(neg & union),
+        "gold_pos": _disp(pos & union), "gold_neg": _disp(neg & union),
         "errs": errs,
     }
+

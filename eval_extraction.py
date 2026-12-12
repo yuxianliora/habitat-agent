@@ -13,8 +13,15 @@ import sys
 
 import config
 import graph
+import ontology
 
 GOLD = config.DATA_DIR / "gold_triples.csv"
+
+
+def _nk(t: tuple) -> tuple[str, str, str]:
+    """比较用的键：同一实体的学名/俗名/中英文压成同一个词，关系统一大写。"""
+    return (ontology.same_key(t[0] or ""), (t[1] or "").strip().upper(),
+            ontology.same_key(t[2] or ""))
 
 
 def load_gold(path: pathlib.Path = GOLD) -> dict[str, dict]:
@@ -22,7 +29,7 @@ def load_gold(path: pathlib.Path = GOLD) -> dict[str, dict]:
     with open(path, encoding="utf-8-sig", newline="") as f:
         for r in csv.DictReader(f):
             doi = r["doc_doi"].strip()
-            key = (r["s_name"].strip(), r["rel"].strip(), r["o_name"].strip())
+            key = _nk((r["s_name"].strip(), r["rel"].strip(), r["o_name"].strip()))
             rows.setdefault(doi, {"pos": set(), "neg": set(), "neutral": set(), "notes": {}})
             bucket = {"1": "pos", "0": "neg"}.get(r["gold"].strip(), "neutral")
             rows[doi][bucket].add(key)
@@ -41,7 +48,7 @@ def load_gold_store(store) -> dict[str, dict]:
         doi = ((lit.get(g.get("doc_id")) or {}).get("doi") or "").strip()
         if not doi:
             continue
-        key = (g["s_name"], g["rel"], g["o_name"])
+        key = _nk((g["s_name"], g["rel"], g["o_name"]))
         rows.setdefault(doi, {"pos": set(), "neg": set(), "neutral": set(), "notes": {}})
         v = int(g.get("gold") if g.get("gold") is not None else 1)
         bucket = "pos" if v == 1 else ("neutral" if v == 2 else "neg")
@@ -76,7 +83,7 @@ def evaluate(store=None, run_id: str | None = None, verbose: bool = True) -> dic
         claims = store.list_claims()
         claims = [c for c in claims if c["doc_id"] == lit["doc_id"]
                   and (run_id is None or c["run_id"] == run_id)]
-        got = {(c["s_name"], c["rel"], c["o_name"]) for c in claims}
+        got = {_nk((c["s_name"], c["rel"], c["o_name"])) for c in claims}
 
         for c in claims:
             lvl = c.get("evidence_level")

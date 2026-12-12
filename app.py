@@ -1852,7 +1852,9 @@ else:
                "亲手抄下每条结论，抄了 12 条，每行还写明“依据是原文哪一句”，存在 `data/gold_triples.csv`。\n"
                "**谁做题**：这个网站里的抽取程序（DeepSeek + 那套校验规则）。它看不到这份答案。\n"
                "**怎么判**：它抽出来的结论拿去和 12 条对，主语、关系、宾语三个词全一样才算对，"
-               "近似的不算。所以这是闭卷考，不是自评。")
+               "近似的不算。唯一的例外是「同一个东西的不同叫法」（学名/俗名/中英文，比如 "
+               "Nomascus hainanus ＝ Hainan gibbon ＝ 海南长臂猿）算同一条——这张对照表写在代码里，"
+               "下面可以点开逐条审。所以这是闭卷考，不是自评。")
     if st.button("运行评测", type="primary"):
         with st.spinner("正在比对……"):
             m = eval_extraction.evaluate(store=store, verbose=False)
@@ -1869,6 +1871,10 @@ else:
                    "**原话真能找到**＝它说「书上写着」的那些话，有多少真的能在原文里逐字搜到，"
                    "这个数是底线，低了就说明它在编。")
         st.caption("标准答案放在 data/gold_triples.csv，每行都写了出处原句，谁都能拿原文重算一遍。")
+        with st.expander("哪些叫法被算成「同一个东西」？（这张表就是全部，可以逐条审）"):
+            st.caption("只影响“判断两条是不是同一条”，不改库里存的原文，也不改图谱上的名字。")
+            for _g in ontology.SYNONYM_GROUPS:
+                st.markdown("- " + " ＝ ".join(_g))
         st.caption(f"这次比对用的基准集：**{m.get('source', 'data/gold_triples.csv')}**，"
                    f"覆盖 {m.get('n_docs', 0)} 篇文献。")
         st.caption("想自己往里加？下面是那份标准答案的现状，可以直接补、可以直接删——"
@@ -1953,7 +1959,9 @@ else:
     st.divider()
     st.subheader("三、换个模型独立再抽一遍（交叉验证）")
     st.caption("一个模型自己抽、自己判，容易“自我感觉良好”。这里让第二个模型把同样几块原文重新抽一遍："
-               "两边都抽到的才叫稳；只有一边抽到的，就是最该人工看原文的地方。要花第二个模型的钱。")
+               "两边都抽到的才叫稳；只有一边抽到的，就是最该人工看原文的地方。要花第二个模型的钱。"
+               "比对时“同一个东西的不同叫法”算同一条（学名 Nomascus hainanus、俗名 Hainan gibbon、"
+               "中文 海南长臂猿 视为同一个），否则明明在说同一件事也会被判成打架。")
     if not CROSS_OK:
         st.info("先在左侧「② 第二个模型（可选，用来交叉验证）」里填它的 key，这个按钮才能用。")
     _m1b = (llm_mod._rt("model", config.LLM_MODEL), llm_mod._rt("base", config.LLM_BASE_URL))

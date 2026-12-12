@@ -290,46 +290,40 @@ def _preset_for(base: str, model: str) -> str:
             return name
     return _CUSTOM
 
-# ---------------- 记住 key：一台设备记一次，刷新不用重填，换设备要重填
-# 存的是浏览器自己的 cookie（这台电脑、这个浏览器），不是我们服务器。
-# 换个设备、换个浏览器、清掉浏览器数据，cookie 就没了，自然要重填。
-_COOKIE_DAYS = 60
+# ---------------- 记住 key：写进你这个页面的网址里，刷新、关掉重开都还在
+# 为什么不用 cookie：实测 Streamlit Cloud 的 st.context.cookies 读不到浏览器 cookie（返回空），
+# 写在网址参数里是唯一能跨刷新生效的办法。它只跟着这个网址走，换台电脑打开新网址就得重填。
+# 代价：网址里会带着 key，别把地址栏整条链接发给别人，也别在带地址栏的截图里露出来。
 
 
-def _ck_read(name: str) -> dict:
-    try:
-        raw = (st.context.cookies or {}).get(name) or ""
-    except Exception:  # noqa: BLE001
-        raw = ""
+def _qp_get(name: str) -> dict:
+    raw = st.query_params.get(name)
+    if isinstance(raw, list):
+        raw = raw[0] if raw else ""
+    raw = (raw or "").strip()
     if not raw:
         return {}
     try:
-        out = json.loads(urllib.parse.unquote(raw))
+        out = json.loads(raw)
         return out if isinstance(out, dict) else {}
     except Exception:  # noqa: BLE001
         return {}
 
 
-def _ck_write(name: str, payload: dict | None) -> None:
-    """写/删这台设备上的 cookie。写不进去也不报错，只是下次还得手填。"""
+def _qp_set(name: str, payload: dict | None) -> None:
     if payload is None:
-        js = f"document.cookie='{name}=;max-age=0;path=/';"
+        try:
+            st.query_params.pop(name, None)
+        except Exception:  # noqa: BLE001
+            pass
     else:
-        val = urllib.parse.quote(json.dumps(payload, ensure_ascii=False))
-        js = (f"document.cookie='{name}={val};max-age={_COOKIE_DAYS * 86400}"
-              f";path=/;SameSite=Lax';")
-    st_html(f"<script>{js}</script>", height=0)
+        st.query_params[name] = json.dumps(payload, ensure_ascii=False)
 
 
 # ---------------- 访客自己的 key：本站不代付模型费用，谁要用谁填
 st.session_state.setdefault("my_base", "https://api.deepseek.com")
 st.session_state.setdefault("my_model", "deepseek-chat")
-_ck = _ck_read("habitat_key")
-try:
-    st.sidebar.caption("DEBUG cookies: " + str(list(st.context.cookies.keys()))[:200]
-                       + " ｜ raw: " + str(_ck)[:80])
-except Exception as _e:  # noqa: BLE001
-    st.sidebar.caption(f"DEBUG cookies ERR {type(_e).__name__}: {_e}")
+_ck = _qp_get("k1")
 if _ck.get("k") and not st.session_state.get("my_key"):
     st.session_state["my_key"] = _ck["k"]
     st.session_state["my_base"] = _ck.get("b") or st.session_state["my_base"]
@@ -338,9 +332,9 @@ if _ck.get("k") and not st.session_state.get("my_key"):
 with st.sidebar.expander("① 填你自己的大模型 Key（必填，否则不能用）", expanded=True):
     st.caption("这个网站不提供免费模型额度。抽文献、翻译、问图谱，都用你自己选的模型、"
                "花你自己的钱（几分钱级别）。")
-    st.caption("**这台设备只填一次**：勾了下面那个「记住」，key 就存在你这台电脑的浏览器里，"
-               "刷新、关掉重开都不用再填；换电脑、换浏览器、清浏览器数据才会要你重填。"
-               "不写进代码，也不存在我们服务器上。公用电脑别勾。")
+    st.caption("**这台设备只填一次**：勾了下面那个「记住」，key 就写进你这个页面的网址里，"
+               "刷新、关掉重开都还在；换电脑、换浏览器打开就得重填。"
+               "代价是网址里会带 key——别把地址栏整条链接发给别人，截图别露出地址栏。公用电脑别勾。")
     if "my_preset_box" not in st.session_state:
         st.session_state["my_preset_box"] = _preset_for(
             st.session_state.get("my_base", ""), st.session_state.get("my_model", ""))
@@ -363,17 +357,17 @@ with st.sidebar.expander("① 填你自己的大模型 Key（必填，否则不�
                             st.session_state.get("my_base", ""),
                             st.session_state.get("my_model", ""))
         if st.session_state.get("remember_key"):
-            _ck_write("habitat_key", {"k": st.session_state.get("my_key", ""),
-                                      "b": st.session_state.get("my_base", ""),
-                                      "m": st.session_state.get("my_model", "")})
+            _qp_set("k1", {"k": st.session_state.get("my_key", ""),
+                           "b": st.session_state.get("my_base", ""),
+                           "m": st.session_state.get("my_model", "")})
         else:
-            _ck_write("habitat_key", None)
+            _qp_set("k1", None)
         st.rerun()
     if kc2.button("清空", use_container_width=True):
         st.session_state["my_key"] = ""
         st.session_state["key_restored"] = False
         llm_mod.set_runtime("", "", "")
-        _ck_write("habitat_key", None)
+        _qp_set("k1", None)
         st.rerun()
     if st.session_state.get("key_restored") and st.session_state.get("my_key"):
         st.caption("（这台设备上次填过的 key 已自动填好，可以直接用。）")
@@ -386,7 +380,7 @@ if st.session_state.get("my_key"):
 # ---------------- 第二个模型：可选，只用来交叉验证“你到底抽得准不准”
 st.session_state.setdefault("cr_base", "https://ark.cn-beijing.volces.com/api/v3")
 st.session_state.setdefault("cr_model", "doubao-seed-2-1-lite-260915")
-_ck2 = _ck_read("habitat_key2")
+_ck2 = _qp_get("k2")
 if _ck2.get("k") and not st.session_state.get("cr_key"):
     st.session_state["cr_key"] = _ck2["k"]
     st.session_state["cr_base"] = _ck2.get("b") or st.session_state["cr_base"]
@@ -417,11 +411,11 @@ with st.sidebar.expander("② 第二个模型（可选，用来交叉验证）",
                           st.session_state.get("cr_base", ""),
                           st.session_state.get("cr_model", ""))
         if st.session_state.get("remember_key2"):
-            _ck_write("habitat_key2", {"k": st.session_state.get("cr_key", ""),
-                                       "b": st.session_state.get("cr_base", ""),
-                                       "m": st.session_state.get("cr_model", "")})
+            _qp_set("k2", {"k": st.session_state.get("cr_key", ""),
+                           "b": st.session_state.get("cr_base", ""),
+                           "m": st.session_state.get("cr_model", "")})
         else:
-            _ck_write("habitat_key2", None)
+            _qp_set("k2", None)
         st.rerun()
 
 if st.session_state.get("cr_key"):

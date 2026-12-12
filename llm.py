@@ -309,6 +309,38 @@ class LLM:
                             "quote": (t.get("quote") or t.get("依据") or "").strip()})
         return cleaned
 
+    _JUDGE_SYSTEM = """你是严格的审稿人，只做一件事：判断一条三元组（主语—关系—宾语）是不是被这段原文明确支持。
+
+规则：
+- 只有这段原文的句子能直接读出这层关系，才算“支持”；靠常识、靠推测、靠别处的段落都不算。
+- 原文说的是相反的、或者指的是别的对象，算“不支持”。
+- 原文根本没同时提到这个主语和这个宾语，算“看不出”。
+- 宁可判“看不出”，也不要替作者猜。
+
+只输出一个 JSON 对象，不要任何解释文字：
+{"verdict":"支持"或"不支持"或"看不出","quote":"原文中最相关的一句原话，没有就填空字符串"}"""
+
+    def judge_claim(self, text: str, s_name: str, rel: str, o_name: str) -> dict:
+        """拿原文当唯一证据，判这条三元组站不站得住。花钱很小，但能替人看原文。"""
+        if self.mode == "mock":
+            return {"verdict": "看不出", "quote": ""}
+        rel_label = ontology.REL_LABEL.get((rel or "").upper(), rel)
+        user = (f"原文：\n{text}\n\n"
+                f"待判三元组：{s_name} —{rel}（{rel_label}）→ {o_name}")
+        raw = _openai_chat([{"role": "system", "content": self._JUDGE_SYSTEM},
+                            {"role": "user", "content": user}],
+                           max_tokens=200, slot=self.slot)
+        self.last_raw = raw or ""
+        try:
+            m = re.search(r"\{[\s\S]*\}", raw or "")
+            obj = json.loads(m.group(0)) if m else {}
+        except Exception:  # noqa: BLE001
+            obj = {}
+        v = str(obj.get("verdict") or "").strip()
+        if v not in ("支持", "不支持", "看不出"):
+            v = "看不出"
+        return {"verdict": v, "quote": str(obj.get("quote") or "").strip()[:200]}
+
     def judge_nli(self, premise: str, hypothesis: str) -> str:
         if self.mode == "mock":
             return _mock_nli(premise, hypothesis)

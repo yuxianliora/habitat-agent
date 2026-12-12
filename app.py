@@ -1957,114 +1957,144 @@ else:
             st.warning(f"{a['code']} {a['title']}｜{a['evidence']}")
 
     st.divider()
-    st.subheader("三、换个模型独立再抽一遍（交叉验证）")
-    st.caption("一个模型自己抽、自己判，容易“自我感觉良好”。这里让第二个模型把同样几块原文重新抽一遍："
-               "两边都抽到的才叫稳；只有一边抽到的，就是最该人工看原文的地方。要花第二个模型的钱。"
-               "比对时“同一个东西的不同叫法”算同一条（学名 Nomascus hainanus、俗名 Hainan gibbon、"
-               "中文 海南长臂猿 视为同一个），否则明明在说同一件事也会被判成打架。")
+    st.subheader("三、两个模型互相判卷（自动，不用你翻原文）")
+    st.markdown(
+        "主模型抽得对不对，光看它自己说不准。这一块让**两个模型 + 一个裁判**互相盯：\n"
+        "1. **第二个模型独立重抽**同一批段落——它没看过主模型的答案，抽到算它自己发现的；\n"
+        "2. **裁判拿原文逐条核**：主模型抽的每条，以及它漏掉的每条，都问一句“这段原文说没说这句话”，"
+        "答「支持／不支持／看不出」，并抄出依据原句；\n"
+        "3. **页面直接出结论**：主模型抽的几条里几条站得住、几条冤枉、漏了几条。你不看原文也能知道它这次干得怎么样。\n\n"
+        "两个模型一致不等于对——两边都这么写、但原文其实没说的，裁判照样判「不支持」。要花钱（重抽 + 判卷），"
+        "所以只在点按钮时跑。")
     if not CROSS_OK:
-        st.info("先在左侧「② 第二个模型（可选，用来交叉验证）」里填它的 key，这个按钮才能用。")
+        st.info("先在左侧「② 第二个模型」里填它的 key，这个按钮才能用。裁判默认用主模型那把 key。")
     _m1b = (llm_mod._rt("model", config.LLM_MODEL), llm_mod._rt("base", config.LLM_BASE_URL))
     _m2b = (llm_mod._rt2("model"), llm_mod._rt2("base"))
     SAME_MODEL = bool(_m2b[0]) and _m1b[0] == _m2b[0] and _m1b[1].rstrip("/") == _m2b[1].rstrip("/")
-    if CROSS_OK and SAME_MODEL:
-        st.warning("你现在两边填的是**同一个模型、同一个接口**。这样跑出来的只能证明"
-                   "「它自己重来一遍还这么抽」，证明不了抽得对：分歧会很少，一致率会虚高。"
-                   "想真检验，换一家（比如主模型 DeepSeek、第二个用豆包），或者用下面的「人工裁定」配标准答案。")
+
     _cds = [x for x in store.list_literature()
             if x.get("verify_status") in ("verified", "user_uploaded") and x.get("path")]
     if _cds:
         _ct = {x["doc_id"]: (x.get("title_zh") or x["title"] or x["doc_id"]) for x in _cds}
-        cc1, cc2 = st.columns([2, 1])
-        _pk = cc1.selectbox("拿哪篇试", list(_ct), format_func=lambda k: _ct[k][:50],
-                            key="cross_pick")
-        _nch = cc2.slider("只抽几块（省钱）", 2, 20, 6, key="cross_n")
-        _n_total = len(store.list_chunks(_pk) or [])
-        d1, d2 = st.columns([1, 2])
-        _start = d1.number_input("从第几块开始抽", min_value=1, max_value=max(1, _n_total),
-                                 value=1, step=1, key="cross_start")
-        d2.caption(f"这篇一共 {_n_total} 块。第 1 块是标题和摘要，往后是前言、方法、结果、讨论；"
-                   f"想看真本事就把起点拉到后半段。")
-        _seg = f"第 {_start}–{min(_n_total, _start + _nch - 1)} 块"
-        if st.button(f"用第二个模型抽{_seg}，比一比", disabled=not CROSS_OK):
-            with st.spinner(f"第二个模型正在逐块抽{_seg}，几十秒到几分钟……"):
+        _pk = st.selectbox("检验哪一篇", list(_ct), format_func=lambda k: _ct[k][:50],
+                           key="cross_pick")
+        _nch, _judge_cap = 8, eval_cross.JUDGE_LIMIT
+        if SAME_MODEL:
+            st.caption("提醒：两边填的是同一个模型。重抽这一遍只能证明“它重来一遍还这么抽”，"
+                       "真正的判断力来自裁判那一环——它拿着原文核，不是自己给自己打分。")
+        st.caption(f"一次自动挑 {_nch} 块（优先挑主模型已经抽过的，没得比就没意义），"
+                   f"裁判最多核 {_judge_cap} 条。粗算 3 角钱以内，具体看段落长度。")
+        if st.button("开始自动检验", type="primary", disabled=not CROSS_OK,
+                     use_container_width=True):
+            with st.spinner("第二个模型在重抽、裁判在逐条核原文，一两分钟……"):
                 try:
                     st.session_state["cross_r"] = eval_cross.cross_check(
-                        store, [_pk], llm_mod.get_cross_llm(), _nch, _start - 1)
+                        store, [_pk], llm_mod.get_cross_llm(), llm_mod.get_llm(),
+                        _nch, _judge_cap)
                     st.session_state["cross_r_doc"] = _pk
+                    st.session_state.pop("cross_fixed", None)
                 except Exception as exc:  # noqa: BLE001
                     st.error(f"没跑成：{type(exc).__name__}: {exc}")
+
         _r = st.session_state.get("cross_r")
         if _r:
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("自己跟自己重来的重复率" if SAME_MODEL else "两边一致率",
-                      f"{_r['agree_rate'] * 100:.0f}%")
-            m2.metric("两边都抽到", len(_r["both"]))
-            m3.metric("只有主模型抽到", len(_r["only_main"]))
-            m4.metric("只有第二个模型抽到", len(_r["only_second"]))
-            st.caption(f"这次重抽第 {_r.get('start', 0) + 1}–{_r.get('start', 0) + _r['n_chunks']} 块"
+            _stt = _r["stat"]
+            _checked = _stt["checked"]
+            _pmain = len(_r["main"])
+            if _checked == 0:
+                st.warning("这一轮没核成（裁判一条都没判出来），先看下面有没有报错。")
+            else:
+                _ok = _stt["支持"]
+                _bad = _stt["不支持"]
+                _meh = _stt["看不出"]
+                _rate = _stt["站得住率"] * 100
+                _line = (f"**主模型这次抽了 {_pmain} 条，裁判核了 {_checked} 条："
+                         f"站得住 {_ok} 条（{_rate:.0f}%）、原文不支持 {_bad} 条、看不出 {_meh} 条。**")
+                if _r["stat"]["漏了_支持"]:
+                    _line += (f" 第二个模型另外发现 {_r['stat']['漏了_支持']} 条主模型没抽到、"
+                              f"但原文确实写了的结论——这是漏抽。")
+                if _bad == 0 and _rate >= 0.8:
+                    st.success(_line + " 这次它没瞎编。")
+                elif _bad >= 1:
+                    st.error(_line + " 有原文不支持的，就是编的，得清掉。")
+                else:
+                    st.warning(_line)
+
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("主模型抽到", f"{len(_r['main'])} 条")
+            c2.metric("第二个模型也抽到", f"{len(_r['both'])} 条")
+            c3.metric("主模型漏掉（裁判确认）", f"{_stt['漏了_支持']} 条")
+            c4.metric("两边一致率", f"{_r['agree_rate'] * 100:.0f}%")
+            st.caption(f"抽的是第 {('、'.join(str(x) for x in _r['chunk_seqs']) or '—')} 块"
                        f"（共 {_r['n_chunks']} 块，全篇 {_r['n_chunk_total']} 块）。"
-                       "一致率高说明两个模型看法接近，不代表都对；只有一边抽到的那些，"
-                       "才是你该亲手翻原文核实的地方。"
-                       + ("（注意：这次两边是同一个模型，主模型那边还是库里以前抽的旧结果，"
-                          "所以这里的分歧只反映随机波动和批次差异，不是两个模型的不同判断。）"
-                          if SAME_MODEL else ""))
+                       "「一致率」只说明两个模型看法像不像，不说明对不对；"
+                       "判对不对看上面那句裁判的结论。")
+
             if _r["errs"]:
-                st.error("第二个模型报错：" + _r["errs"][0])
-            if not _r["main"] and _r["second"]:
-                st.info("注意：这几块主模型以前没抽过（库里没有），所以全都落在「只有第二个模型」。"
-                        "想去流水线把这片补抽一遍，或把起点挪到已经抽过的块，才比得出来。")
+                st.error("中途报错：" + _r["errs"][0])
             if _r.get("empties"):
                 _ne = len(_r["empties"])
-                with st.expander(f"有 {_ne} 块第二个模型回的是空数组 []（不是出错，点开可核对原文）"):
-                    st.caption("[] 的意思是「这块读完，没有能写成 主语—关系—宾语 的结论」——"
-                               "摘要、前言、方法这类只讲“我们怎么做的”段落，本来就抽不出东西。"
-                               f"这次另外 {_r['n_chunks'] - _ne} 块是抽到了东西的。"
-                               "真出错会显示红色报错，不会显示 []。")
+                with st.expander(f"有 {_ne} 块第二个模型回的是空数组 []（不是出错）"):
+                    st.caption("[] 的意思是“这块读完没有能写成 主语—关系—宾语的结论”。"
+                               "摘要、前言、方法这类只讲“我们怎么做的”段落本来就抽不出东西。"
+                               f"这次另外 {_r['n_chunks'] - _ne} 块是抽到了东西的。")
                     for _e in _r["empties"][:5]:
                         st.markdown(f"**第 {_e['seq']} 块**（{_e['len']} 字）原始回复：")
                         st.code(_e["raw"] or "（空）", language="text")
-            _tab = ([{"哪边抽到的": "只有主模型", "主语": s,
-                      "关系": ontology.REL_LABEL.get(rel, rel), "宾语": o}
-                     for s, rel, o in _r["only_main"][:20]]
-                    + [{"哪边抽到的": "只有第二个模型", "主语": s,
-                        "关系": ontology.REL_LABEL.get(rel, rel), "宾语": o}
-                       for s, rel, o in _r["only_second"][:20]])
-            if _tab:
-                st.dataframe(_tab, use_container_width=True, hide_index=True)
-                _rdoc = st.session_state.get("cross_r_doc", _pk)
-                st.markdown(f"**人工裁定分歧**（依据：《{_ct.get(_rdoc, _rdoc)[:40]}》）："
-                            "翻原文看一遍，点一下就把这条写进标准答案，"
-                            "以后评测按你的裁定算，不再问模型。")
-                _items = ([("只有主模型抽到", s, rel, o) for s, rel, o in _r["only_main"][:10]]
-                          + [("只有第二个模型抽到", s, rel, o)
-                             for s, rel, o in _r["only_second"][:10]])
-                for _i, (_side, _s, _rel, _o) in enumerate(_items):
-                    _lb = (f"{_i + 1}. {_s} —{ontology.REL_LABEL.get(_rel, _rel)}→ {_o}"
-                           f"｜{_side}")
-                    with st.expander(_lb):
-                        st.caption("翻原文看一遍再定。判“对”＝以后抽到这条算对；"
-                                   "判“错”＝以后抽到这条算多抽。")
-                        _bx, _by = st.columns(2)
-                        if _bx.button("我看过原文了：这条对", key=f"cxok_{_i}",
-                                      use_container_width=True):
-                            store.add_gold({"doc_id": _rdoc, "s_name": _s, "rel": _rel,
-                                            "o_name": _o, "gold": 1,
-                                            "note": "交叉验证分歧，人工裁定：对"})
-                            flush_store()
-                            st.success("已存进标准答案。")
-                        if _by.button("我看过原文了：这条错", key=f"cxno_{_i}",
-                                      use_container_width=True):
-                            store.add_gold({"doc_id": _rdoc, "s_name": _s, "rel": _rel,
-                                            "o_name": _o, "gold": 0,
-                                            "note": "交叉验证分歧，人工裁定：错"})
-                            flush_store()
-                            st.success("已存成错例。")
+
+            if _r["judged"]:
+                _vcolor = {"支持": "✅ 原文支持", "不支持": "❌ 原文不支持", "看不出": "❔ 看不出"}
+                _rows = [{"结论": _vcolor.get(j["verdict"], j["verdict"]),
+                          "谁抽到的": j["side"],
+                          "主语": j["s"],
+                          "关系": ontology.REL_LABEL.get(j["rel"], j["rel"]),
+                          "宾语": j["o"],
+                          "原文依据": (j["quote"] or "—")[:90]}
+                         for j in _r["judged"]]
+                st.dataframe(_rows, use_container_width=True, hide_index=True)
+
+                _bad_items = [j for j in _r["judged"] if j["verdict"] == "不支持" and j["claim_id"]]
+                _miss_items = [j for j in _r["judged"]
+                               if j["side"] == "主模型没抽到" and j["verdict"] == "支持"]
+                if _bad_items or _miss_items:
+                    st.markdown(f"**按裁判结果一键纠正**：清掉 {len(_bad_items)} 条编的、"
+                                f"补进 {len(_miss_items)} 条漏的。改的是库，你会看到改动清单。")
+                    if st.button("照裁判的结论改库", key="cross_apply"):
+                        _fixed = []
+                        for j in _bad_items:
+                            store.set_claim_status(j["claim_id"], "rejected",
+                                                   "自动检验：裁判判原文不支持")
+                            _fixed.append(f"作废：{j['s']} —{j['rel']}→ {j['o']}")
+                        for j in _miss_items:
+                            s_type, s_can = ontology.canonical_of(j["s"])
+                            o_type, o_can = ontology.canonical_of(j["o"])
+                            store.add_claim({"doc_id": st.session_state.get("cross_r_doc", _pk),
+                                             "chunk_id": j["chunk_id"], "s_name": s_can,
+                                             "s_type": s_type, "rel": j["rel"],
+                                             "o_name": o_can, "o_type": o_type,
+                                             "quote": j["quote"] or "",
+                                             "confidence": 0.6, "evidence_level": "L2",
+                                             "review_status": "pending",
+                                             "run_id": "cross_fix"})
+                            _fixed.append(f"补入：{j['s']} —{j['rel']}→ {j['o']}")
+                        try:
+                            store.rebuild_edges()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        flush_store()
+                        st.session_state["cross_fixed"] = _fixed
+                        st.rerun()
+                if st.session_state.get("cross_fixed"):
+                    st.success("已按裁判结论改完，共 " + str(len(st.session_state["cross_fixed"]))
+                               + " 处：")
+                    st.code("\n".join(st.session_state["cross_fixed"]), language="text")
             else:
-                st.success("两边完全一致，没有分歧条目。")
+                st.info("这一轮没有需要裁判的条目（两边都空，或者条数已到上限）。"
+                        "换一篇、或先去流水线把这篇抽出来再检验。")
+
             if _r["gold_neg"]:
-                st.warning(f"注意：这次抽到的里面有 {len(_r['gold_neg'])} 条，"
-                           "人工标准答案判的是“不该抽”，优先处理这些。")
+                st.warning(f"另外：这次抽到的里面有 {len(_r['gold_neg'])} 条，"
+                           "你以前人工标过“不该抽”，注意对上。")
 
     st.divider()
     st.subheader("四、这套系统一共设了几道关卡")

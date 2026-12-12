@@ -1,14 +1,20 @@
-"""双模型交叉验证：用第二个模型把同一批原文再抽一遍，和主模型的结果逐条对。
+"""两个模型互相检验（自动判卷，不需要人一条条看原文）。
 
-为什么要这个：一个模型自己抽、自己判，永远会“自己觉得自己对”。
-换一个模型独立抽一遍，两边都抽到的结论才算稳；只有一边抽到的，人工重点看。
+为什么这么做：一个模型自己抽、自己判，永远“自我感觉良好”。所以这里做两件事——
+  1) 让第二个模型把同一批原文独立再抽一遍；
+  2) 由裁判（默认用主模型，另开一个只判“站不站得住”的活）拿着原文逐条核：
+     这条三元组到底有没有原文支持。两个模型都说有，但原文其实没说，也算错。
 
-注意：这一步要真花钱（第二个模型按块调用），所以只在人点了按钮时跑，不自动跑。
+输出给人看的只有三句话：主模型抽的几条里，几条站得住、几条站不住、几条看不出；
+以及第二个模型发现了主模型漏掉的哪几条。要花第二个模型和裁判的钱，只在人工点时跑。
 """
 from __future__ import annotations
 
 import eval_extraction
 import ontology
+
+# 一次最多判几条，防止一篇文章几十条把预算烧穿
+JUDGE_LIMIT = 12
 
 
 def _key(s: str, rel: str, o: str) -> tuple[str, str, str]:
@@ -16,103 +22,144 @@ def _key(s: str, rel: str, o: str) -> tuple[str, str, str]:
     return (ontology.same_key(s or ""), (rel or "").strip().upper(), ontology.same_key(o or ""))
 
 
-def _chunks(store, doc_ids: list[str], max_chunks: int, start: int = 0) -> list[dict]:
-    """取第 start+1 块开始往后 max_chunks 块（start 从 0 数）。"""
-    out: list[dict] = []
+def _pick_chunks(store, doc_ids: list[str], max_chunks: int) -> list[dict]:
+    """自动挑要检验的块：优先挑主模型已经抽过的（否则没得比），并在这批里均匀取样。"""
+    picked: list[dict] = []
     for d in doc_ids:
-        chs = list(store.list_chunks(d) or [])
-        chs.sort(key=lambda x: (x.get("seq") or 0))
-        out.extend(chs[start:start + max_chunks])
-    return out
+        chs = sorted(store.list_chunks(d) or [], key=lambda x: (x.get("seq") or 0))
+        if not chs:
+            continue
+        claimed = {c.get("chunk_id") for c in store.list_claims(doc_id=d)}
+        pool = [c for c in chs if c.get("chunk_id") in claimed]
+        if not pool:
+            pool = chs[max(1, len(chs) // 5):]      # 没抽过就跳开标题摘要，从正文里取
+        if len(pool) > max_chunks:
+            step = len(pool) / max_chunks
+            pool = [pool[int(i * step)] for i in range(max_chunks)]
+        picked.extend(pool)
+    return picked
 
 
-def cross_check(store, doc_ids: list[str], llm_cross, max_chunks: int = 8,
-                start: int = 0) -> dict:
-    """跑一次交叉验证。
+def cross_check(store, doc_ids: list[str], llm_cross, llm_judge=None,
+                max_chunks: int = 8, judge_limit: int = JUDGE_LIMIT,
+                start: int | None = None) -> dict:
+    """跑一次自动检验。
 
-    返回：
-      n_chunks      这次实际重抽了几块
-      main          主模型（库里已有证据）在这几块里抽到的三元组
-      second        第二个模型新抽到的三元组
-      both/only_main/only_second
-      agree_rate    两个模型都抽到的 / 两边并集（越高说明越一致）
-      gold_pos/gold_neg  这几块涉及的、人工标准答案里判为“该抽到/不该抽”的条数
-      errs          第二个模型调用时的报错
+    start 只在前端指定了起点时才用；不给就自动挑块。
+    返回里带 stat：主模型这次抽的 N 条里，支持/不支持/看不出各几条，以及漏了几条。
     """
-    chunks = _chunks(store, doc_ids, max_chunks, start)
-    chunk_ids = {c["chunk_id"] for c in chunks}
+    if start is None:
+        chunks = _pick_chunks(store, doc_ids, max_chunks)
+    else:
+        chunks = []
+        for d in doc_ids:
+            chs = sorted(store.list_chunks(d) or [], key=lambda x: (x.get("seq") or 0))
+            chunks.extend(chs[start:start + max_chunks])
 
-    main: set[tuple[str, str, str]] = set()
-    main_raw: dict[tuple[str, str, str], tuple[str, str, str]] = {}
+    chunk_ids = {c["chunk_id"] for c in chunks}
+    text_of = {c["chunk_id"]: (c.get("text") or "") for c in chunks}
+
+    main: dict[tuple[str, str, str], dict] = {}
     for d in doc_ids:
         for c in store.list_claims(doc_id=d):
             if c.get("chunk_id") in chunk_ids:
                 k = _key(c["s_name"], c["rel"], c["o_name"])
-                main.add(k)
-                main_raw.setdefault(k, (c["s_name"], c["rel"], c["o_name"]))
+                main.setdefault(k, {"s": c["s_name"], "rel": c["rel"], "o": c["o_name"],
+                                    "claim_id": c.get("claim_id"),
+                                    "chunk_id": c.get("chunk_id")})
 
-    second: set[tuple[str, str, str]] = set()
-    second_raw: dict[tuple[str, str, str], tuple[str, str, str]] = {}
+    second: dict[tuple[str, str, str], dict] = {}
     errs: list[str] = []
     empties: list[dict] = []
     for ch in chunks:
         try:
             got = llm_cross.extract_triples(ch.get("text") or "")
             if not got:
-                # 一条都没抽到最容易让人以为“模型很烂”，其实常常是它用了别的键名或回了句废话。
-                # 把原始回复留一小段给页面看，别再让人瞎猜。
-                raw = getattr(llm_cross, "last_raw", "") or ""
-                empties.append({"seq": ch.get("seq"), "raw": raw[:400],
+                empties.append({"seq": ch.get("seq"),
+                                "raw": (getattr(llm_cross, "last_raw", "") or "")[:400],
                                 "len": len(ch.get("text") or "")})
             for t in got:
                 if t.get("s_name") and t.get("o_name") and t.get("rel"):
                     k = _key(t["s_name"], t["rel"], t["o_name"])
-                    second.add(k)
-                    second_raw.setdefault(k, (t["s_name"], t["rel"], t["o_name"]))
+                    second.setdefault(k, {"s": t["s_name"], "rel": t["rel"], "o": t["o_name"],
+                                          "chunk_id": ch["chunk_id"]})
         except Exception as exc:  # noqa: BLE001
             errs.append(f"{type(exc).__name__}: {exc}")
             break
 
-    both = main & second
-    only_main = main - second
-    only_second = second - main
-    union = main | second
-    rate = len(both) / len(union) if union else 0.0
+    both = [k for k in main if k in second]
+    only_main = [k for k in main if k not in second]
+    only_second = [k for k in second if k not in main]
 
-    # 顺手和人工标准答案对一下：这批块里，哪些结论是“该抽到”、哪些是“不该抽”
+    # ---- 裁判环节：主模型抽的每条都要核；主模型漏的也核（漏的也可能是主模型该抽到的）
+    judged: list[dict] = []
+    quota = judge_limit
+    order = ([(k, "主模型抽的") for k in only_main]
+             + [(k, "两边都抽到") for k in both]
+             + [(k, "主模型没抽到") for k in only_second])
+    for k, side in order:
+        if quota <= 0 or llm_judge is None:
+            break
+        item = second.get(k) if side == "主模型没抽到" else main[k]
+        txt = text_of.get(item.get("chunk_id") or "", "")
+        if not txt:
+            # 第二个模型独有的条目也可能落在别块，退一步用整篇能拿到的块文本
+            txt = max((text_of.values() or [""]), key=len)
+        try:
+            v = llm_judge.judge_claim(txt, item["s"], item["rel"], item["o"])
+        except Exception as exc:  # noqa: BLE001
+            errs.append(f"裁判出错 {type(exc).__name__}: {exc}")
+            break
+        quota -= 1
+        judged.append({"side": side, "s": item["s"], "rel": item["rel"], "o": item["o"],
+                       "verdict": v.get("verdict", "看不出"),
+                       "quote": v.get("quote", ""),
+                       "chunk_id": item.get("chunk_id"),
+                       "claim_id": item.get("claim_id") if side != "主模型没抽到" else None,
+                       "key": k})
+
+    # ---- 汇总：主模型这次抽的，几条站得住
+    stat = {"main_n": len(main), "second_n": len(second),
+            "支持": 0, "不支持": 0, "看不出": 0,
+            "漏了_支持": 0, "漏了_不算": 0}
+    for j in judged:
+        if j["side"] in ("主模型抽的", "两边都抽到"):
+            stat[j["verdict"]] = stat.get(j["verdict"], 0) + 1
+        else:
+            if j["verdict"] == "支持":
+                stat["漏了_支持"] += 1
+            else:
+                stat["漏了_不算"] += 1
+    checked = stat["支持"] + stat["不支持"] + stat["看不出"]
+    stat["checked"] = checked
+    stat["站得住率"] = (stat["支持"] / checked) if checked else 0.0
+
+    # 顺手对一下人工标准答案（只用来提示，不参与上面判卷）
     gold = eval_extraction.load_gold_store(store) or {}
     lit = {d["doc_id"]: d for d in store.list_literature()}
-    pos: set[tuple[str, str, str]] = set()
-    neg: set[tuple[str, str, str]] = set()
-    gold_raw: dict[tuple[str, str, str], tuple[str, str, str]] = {}
+    gold_neg = []
     for d in doc_ids:
         doi = ((lit.get(d) or {}).get("doi") or "").strip()
-        g = gold.get(doi) or {}
-        for t in list(g.get("pos") or ()):
-            pos.add(_key(*t))
-            gold_raw[_key(*t)] = t
-        for t in list(g.get("neg") or ()):
-            neg.add(_key(*t))
-            gold_raw[_key(*t)] = t
+        for t in (gold.get(doi) or {}).get("neg") or ():
+            if _key(*t) in main or _key(*t) in second:
+                gold_neg.append(tuple(t))
 
-    def _disp(keys, prefer_main=True):
-        """对外一律显示原文写法（哪个模型写的就显示哪个），比较用归一键。"""
-        out = []
-        for k in keys:
-            t = (main_raw.get(k) if prefer_main else None) or second_raw.get(k) \
-                or main_raw.get(k) or gold_raw.get(k) or k
-            out.append(t)
-        return sorted(out)
+    def _rows(keys, where):
+        return [{"s": where[k]["s"], "rel": where[k]["rel"], "o": where[k]["o"]} for k in keys]
 
     return {
         "n_chunks": len(chunks),
-        "start": start,
+        "chunk_seqs": [c.get("seq") for c in chunks],
         "n_chunk_total": sum(len(store.list_chunks(d) or []) for d in doc_ids),
-        "main": _disp(main), "second": _disp(second, False),
-        "both": _disp(both), "only_main": _disp(only_main),
-        "only_second": _disp(only_second, False),
-        "agree_rate": rate,
-        "gold_pos": _disp(pos & union), "gold_neg": _disp(neg & union),
-        "errs": errs, "empties": empties,
+        "main": _rows(both + only_main, main),
+        "second": _rows(both + only_second, second),
+        "both": [{"s": main[k]["s"], "rel": main[k]["rel"], "o": main[k]["o"]} for k in both],
+        "only_main": _rows(only_main, main),
+        "only_second": _rows(only_second, second),
+        "agree_rate": len(both) / len(main | second) if (main or second) else 0.0,
+        "judged": judged,
+        "stat": stat,
+        "gold_neg": gold_neg,
+        "errs": errs,
+        "empties": empties,
     }
-

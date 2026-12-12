@@ -1919,8 +1919,12 @@ else:
                "所以这两个数是**下界估计**，真实水平只会更高，不会更低。")
     if not CROSS_OK:
         st.info("先在左侧「② 第二个模型」里填它的 key，这一块才能用。")
-    _k2 = st.slider("抽多少块（每块约一千字）", 6, 24, 12, key="audit_k")
-    st.caption(f"粗算：{_k2} 块 ≈ {_k2} 次调用，几分钱。")
+    _ndoc = len([x for x in store.list_literature()
+                 if x.get("verify_status") in ("verified", "user_uploaded")
+                 and (store.list_chunks(x["doc_id"]) or [])][:3])
+    _k2 = st.slider("每篇抽多少块（每块约一千字）", 6, 24, 12, key="audit_k")
+    st.caption(f"粗算：{_ndoc} 篇 × {_k2} 块 ≈ {_ndoc * _k2} 次调用，几角钱。"
+               "只取前 3 篇有全文的文献，避免一篇太长把预算吃光。")
     if st.button("跑抽样复检", disabled=not CROSS_OK):
         _pools = [x["doc_id"] for x in store.list_literature()
                   if x.get("verify_status") in ("verified", "user_uploaded")

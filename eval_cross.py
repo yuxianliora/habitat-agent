@@ -16,16 +16,18 @@ def _key(s: str, rel: str, o: str) -> tuple[str, str, str]:
     return (ontology.same_key(s or ""), (rel or "").strip().upper(), ontology.same_key(o or ""))
 
 
-def _chunks(store, doc_ids: list[str], max_chunks: int) -> list[dict]:
+def _chunks(store, doc_ids: list[str], max_chunks: int, start: int = 0) -> list[dict]:
+    """取第 start+1 块开始往后 max_chunks 块（start 从 0 数）。"""
     out: list[dict] = []
     for d in doc_ids:
         chs = list(store.list_chunks(d) or [])
         chs.sort(key=lambda x: (x.get("seq") or 0))
-        out.extend(chs[:max_chunks])
+        out.extend(chs[start:start + max_chunks])
     return out
 
 
-def cross_check(store, doc_ids: list[str], llm_cross, max_chunks: int = 8) -> dict:
+def cross_check(store, doc_ids: list[str], llm_cross, max_chunks: int = 8,
+                start: int = 0) -> dict:
     """跑一次交叉验证。
 
     返回：
@@ -37,7 +39,7 @@ def cross_check(store, doc_ids: list[str], llm_cross, max_chunks: int = 8) -> di
       gold_pos/gold_neg  这几块涉及的、人工标准答案里判为“该抽到/不该抽”的条数
       errs          第二个模型调用时的报错
     """
-    chunks = _chunks(store, doc_ids, max_chunks)
+    chunks = _chunks(store, doc_ids, max_chunks, start)
     chunk_ids = {c["chunk_id"] for c in chunks}
 
     main: set[tuple[str, str, str]] = set()
@@ -104,6 +106,7 @@ def cross_check(store, doc_ids: list[str], llm_cross, max_chunks: int = 8) -> di
 
     return {
         "n_chunks": len(chunks),
+        "start": start,
         "n_chunk_total": sum(len(store.list_chunks(d) or []) for d in doc_ids),
         "main": _disp(main), "second": _disp(second, False),
         "both": _disp(both), "only_main": _disp(only_main),

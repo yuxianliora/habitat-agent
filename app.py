@@ -325,6 +325,11 @@ def _ck_write(name: str, payload: dict | None) -> None:
 st.session_state.setdefault("my_base", "https://api.deepseek.com")
 st.session_state.setdefault("my_model", "deepseek-chat")
 _ck = _ck_read("habitat_key")
+try:
+    st.sidebar.caption("DEBUG cookies: " + str(list(st.context.cookies.keys()))[:200]
+                       + " ｜ raw: " + str(_ck)[:80])
+except Exception as _e:  # noqa: BLE001
+    st.sidebar.caption(f"DEBUG cookies ERR {type(_e).__name__}: {_e}")
 if _ck.get("k") and not st.session_state.get("my_key"):
     st.session_state["my_key"] = _ck["k"]
     st.session_state["my_base"] = _ck.get("b") or st.session_state["my_base"]

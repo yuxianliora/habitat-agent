@@ -263,13 +263,32 @@ def bootstrap():
 
 store = bootstrap()
 
-# 大模型预设：访客选一家，接口地址和模型名自动填好，也允许自己改
+# 大模型预设：选一家，地址和模型名自动填好，用户只管填 key；最后一项留给自己填
 MODEL_PRESETS = {
-    "豆包方舟（火山引擎）": ("https://ark.cn-beijing.volces.com/api/v3", "doubao-seed-2-1-lite-260915"),
-    "DeepSeek": ("https://api.deepseek.com", "deepseek-chat"),
-    "OpenAI": ("https://api.openai.com/v1", "gpt-4o-mini"),
-    "自定义（自己填地址和模型名）": ("", ""),
+    "豆包方舟 · Seed 2.1 lite（便宜、够用）":
+        ("https://ark.cn-beijing.volces.com/api/v3", "doubao-seed-2-1-lite-260915"),
+    "DeepSeek · deepseek-chat":
+        ("https://api.deepseek.com", "deepseek-chat"),
+    "Kimi（月之暗面）· moonshot-v1-8k":
+        ("https://api.moonshot.cn/v1", "moonshot-v1-8k"),
+    "智谱 GLM · glm-4-flash":
+        ("https://open.bigmodel.cn/api/paas/v4", "glm-4-flash"),
+    "通义千问 · qwen-plus":
+        ("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus"),
+    "OpenAI · gpt-4o-mini":
+        ("https://api.openai.com/v1", "gpt-4o-mini"),
+    "自定义（自己填接口地址和模型名）": ("", ""),
 }
+_PRESET_NAMES = list(MODEL_PRESETS)
+_CUSTOM = _PRESET_NAMES[-1]
+
+
+def _preset_for(base: str, model: str) -> str:
+    """反查：现在配的地址和模型对得上哪一家，对不上就是自定义。"""
+    for name, (b, m) in MODEL_PRESETS.items():
+        if b and base.rstrip("/") == b.rstrip("/") and model == m:
+            return name
+    return _CUSTOM
 
 # ---------------- 记住 key：一台设备记一次，刷新不用重填，换设备要重填
 # 存的是浏览器自己的 cookie（这台电脑、这个浏览器），不是我们服务器。
@@ -317,15 +336,21 @@ with st.sidebar.expander("① 填你自己的大模型 Key（必填，否则不�
     st.caption("**这台设备只填一次**：勾了下面那个「记住」，key 就存在你这台电脑的浏览器里，"
                "刷新、关掉重开都不用再填；换电脑、换浏览器、清浏览器数据才会要你重填。"
                "不写进代码，也不存在我们服务器上。公用电脑别勾。")
-    _mp = st.selectbox("用哪家模型", list(MODEL_PRESETS), index=1, key="my_preset")
-    if _mp != st.session_state.get("my_preset_applied") and MODEL_PRESETS[_mp][0]:
+    if "my_preset_box" not in st.session_state:
+        st.session_state["my_preset_box"] = _preset_for(
+            st.session_state.get("my_base", ""), st.session_state.get("my_model", ""))
+    _mp = st.selectbox("用哪个模型（地址和模型名已帮你填好）", _PRESET_NAMES, key="my_preset_box")
+    if MODEL_PRESETS[_mp][0] and _mp != st.session_state.get("my_preset_applied"):
         st.session_state["my_base"] = MODEL_PRESETS[_mp][0]
         st.session_state["my_model"] = MODEL_PRESETS[_mp][1]
         st.session_state["my_preset_applied"] = _mp
-    st.text_input("API Key", type="password", key="my_key")
-    st.text_input("接口地址", key="my_base")
-    st.text_input("模型名", key="my_model",
-                  help="豆包方舟填模型 ID（如 doubao-seed-2-1-lite-260915）；DeepSeek 填 deepseek-chat。")
+    st.text_input("API Key（只需要填这一项）", type="password", key="my_key")
+    with st.expander("高级：接口地址和模型名（一般不用动）"):
+        st.text_input("接口地址", key="my_base")
+        st.text_input("模型名", key="my_model",
+                      help="豆包方舟填模型 ID（如 doubao-seed-2-1-lite-260915）；DeepSeek 填 deepseek-chat。")
+        st.caption(f"现在实际在用：{st.session_state.get('my_base','')} ｜ "
+                   f"{st.session_state.get('my_model','')}")
     st.checkbox("在这台设备上记住（刷新不用重填）", value=True, key="remember_key")
     kc1, kc2 = st.columns(2)
     if kc1.button("用这个 key", use_container_width=True, type="primary"):
@@ -365,15 +390,22 @@ with st.sidebar.expander("② 第二个模型（可选，用来交叉验证）",
     st.caption("换一个模型独立把原文再抽一遍，两个都抽到的才叫稳。"
                "**这个功能强弱取决于第二个模型本身**：换个更强的模型，分歧指出的地方更有参考价值；"
                "换同一个模型等于自己跟自己比，说明力很弱。不填也能用全站，只是交叉验证按钮会灰着。")
-    _cp = st.selectbox("用哪家模型", list(MODEL_PRESETS), index=0, key="cr_preset")
-    if _cp != st.session_state.get("cr_preset_applied") and MODEL_PRESETS[_cp][0]:
+    if "cr_preset_box" not in st.session_state:
+        st.session_state["cr_preset_box"] = _preset_for(
+            st.session_state.get("cr_base", ""), st.session_state.get("cr_model", ""))
+    _cp = st.selectbox("用哪个模型（地址和模型名已帮你填好）", _PRESET_NAMES,
+                       key="cr_preset_box")
+    if MODEL_PRESETS[_cp][0] and _cp != st.session_state.get("cr_preset_applied"):
         st.session_state["cr_base"] = MODEL_PRESETS[_cp][0]
         st.session_state["cr_model"] = MODEL_PRESETS[_cp][1]
         st.session_state["cr_preset_applied"] = _cp
-    st.text_input("第二个模型的 Key", type="password", key="cr_key")
-    st.text_input("接口地址", key="cr_base")
-    st.text_input("模型名", key="cr_model",
-                  help="豆包方舟填模型 ID（如 doubao-seed-2-1-lite-260915）；OpenAI 填 gpt-4o-mini 这类名字。")
+    st.text_input("第二个模型的 Key（只需要填这一项）", type="password", key="cr_key")
+    with st.expander("高级：接口地址和模型名（一般不用动）"):
+        st.text_input("接口地址", key="cr_base")
+        st.text_input("模型名", key="cr_model",
+                      help="豆包方舟填模型 ID（如 doubao-seed-2-1-lite-260915）；OpenAI 填 gpt-4o-mini 这类名字。")
+        st.caption(f"现在实际在用：{st.session_state.get('cr_base','')} ｜ "
+                   f"{st.session_state.get('cr_model','')}")
     st.checkbox("在这台设备上记住这个 key", value=True, key="remember_key2")
     if st.button("用这个第二个模型", use_container_width=True):
         llm_mod.set_cross(st.session_state.get("cr_key", ""),

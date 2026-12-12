@@ -1978,12 +1978,19 @@ else:
         cc1, cc2 = st.columns([2, 1])
         _pk = cc1.selectbox("拿哪篇试", list(_ct), format_func=lambda k: _ct[k][:50],
                             key="cross_pick")
-        _nch = cc2.slider("只抽前几块（省钱）", 2, 20, 6, key="cross_n")
-        if st.button(f"用第二个模型抽这 {_nch} 块，比一比", disabled=not CROSS_OK):
-            with st.spinner("第二个模型正在逐块抽，几十秒到几分钟……"):
+        _nch = cc2.slider("只抽几块（省钱）", 2, 20, 6, key="cross_n")
+        _n_total = len(store.list_chunks(_pk) or [])
+        d1, d2 = st.columns([1, 2])
+        _start = d1.number_input("从第几块开始抽", min_value=1, max_value=max(1, _n_total),
+                                 value=1, step=1, key="cross_start")
+        d2.caption(f"这篇一共 {_n_total} 块。第 1 块是标题和摘要，往后是前言、方法、结果、讨论；"
+                   f"想看真本事就把起点拉到后半段。")
+        _seg = f"第 {_start}–{min(_n_total, _start + _nch - 1)} 块"
+        if st.button(f"用第二个模型抽{_seg}，比一比", disabled=not CROSS_OK):
+            with st.spinner(f"第二个模型正在逐块抽{_seg}，几十秒到几分钟……"):
                 try:
                     st.session_state["cross_r"] = eval_cross.cross_check(
-                        store, [_pk], llm_mod.get_cross_llm(), _nch)
+                        store, [_pk], llm_mod.get_cross_llm(), _nch, _start - 1)
                     st.session_state["cross_r_doc"] = _pk
                 except Exception as exc:  # noqa: BLE001
                     st.error(f"没跑成：{type(exc).__name__}: {exc}")
@@ -1995,7 +2002,8 @@ else:
             m2.metric("两边都抽到", len(_r["both"]))
             m3.metric("只有主模型抽到", len(_r["only_main"]))
             m4.metric("只有第二个模型抽到", len(_r["only_second"]))
-            st.caption(f"这次重抽了 {_r['n_chunks']} 块（全篇共 {_r['n_chunk_total']} 块）。"
+            st.caption(f"这次重抽第 {_r.get('start', 0) + 1}–{_r.get('start', 0) + _r['n_chunks']} 块"
+                       f"（共 {_r['n_chunks']} 块，全篇 {_r['n_chunk_total']} 块）。"
                        "一致率高说明两个模型看法接近，不代表都对；只有一边抽到的那些，"
                        "才是你该亲手翻原文核实的地方。"
                        + ("（注意：这次两边是同一个模型，主模型那边还是库里以前抽的旧结果，"
@@ -2003,6 +2011,9 @@ else:
                           if SAME_MODEL else ""))
             if _r["errs"]:
                 st.error("第二个模型报错：" + _r["errs"][0])
+            if not _r["main"] and _r["second"]:
+                st.info("注意：这几块主模型以前没抽过（库里没有），所以全都落在「只有第二个模型」。"
+                        "想去流水线把这片补抽一遍，或把起点挪到已经抽过的块，才比得出来。")
             if _r.get("empties"):
                 _ne = len(_r["empties"])
                 with st.expander(f"有 {_ne} 块第二个模型回的是空数组 []（不是出错，点开可核对原文）"):

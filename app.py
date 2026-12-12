@@ -2004,7 +2004,12 @@ else:
             if _r["errs"]:
                 st.error("第二个模型报错：" + _r["errs"][0])
             if _r.get("empties"):
-                with st.expander(f"第二个模型有 {len(_r['empties'])} 块一条都没抽到（点开看它回了什么）"):
+                _ne = len(_r["empties"])
+                with st.expander(f"有 {_ne} 块第二个模型回的是空数组 []（不是出错，点开可核对原文）"):
+                    st.caption("[] 的意思是「这块读完，没有能写成 主语—关系—宾语 的结论」——"
+                               "摘要、前言、方法这类只讲“我们怎么做的”段落，本来就抽不出东西。"
+                               f"这次另外 {_r['n_chunks'] - _ne} 块是抽到了东西的。"
+                               "真出错会显示红色报错，不会显示 []。")
                     for _e in _r["empties"][:5]:
                         st.markdown(f"**第 {_e['seq']} 块**（{_e['len']} 字）原始回复：")
                         st.code(_e["raw"] or "（空）", language="text")

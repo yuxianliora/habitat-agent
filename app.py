@@ -263,7 +263,7 @@ store = bootstrap()
 
 # 大模型预设：访客选一家，接口地址和模型名自动填好，也允许自己改
 MODEL_PRESETS = {
-    "豆包方舟（火山引擎）": ("https://ark.cn-beijing.volces.com/api/v3", "doubao-seed-2-0-lite-260428"),
+    "豆包方舟（火山引擎）": ("https://ark.cn-beijing.volces.com/api/v3", "doubao-seed-2-1-lite-260915"),
     "DeepSeek": ("https://api.deepseek.com", "deepseek-chat"),
     "OpenAI": ("https://api.openai.com/v1", "gpt-4o-mini"),
     "自定义（自己填地址和模型名）": ("", ""),
@@ -303,7 +303,7 @@ if st.session_state.get("my_key"):
 
 # ---------------- 第二个模型：可选，只用来交叉验证“你到底抽得准不准”
 st.session_state.setdefault("cr_base", "https://ark.cn-beijing.volces.com/api/v3")
-st.session_state.setdefault("cr_model", "doubao-seed-2-0-lite-260428")
+st.session_state.setdefault("cr_model", "doubao-seed-2-1-lite-260915")
 with st.sidebar.expander("② 第二个模型（可选，用来交叉验证）", expanded=False):
     st.caption("换一个模型独立把原文再抽一遍，两个都抽到的才叫稳。"
                "**这个功能强弱取决于第二个模型本身**：换个更强的模型，分歧指出的地方更有参考价值；"
@@ -1953,6 +1953,7 @@ else:
 # ---------------------------------------------------------------- 收尾：英文自动中文
 # 页面全部画完后再统一翻，这样一页最多花一次调用；翻完重画，这一页的英文就都带中文了。
 zh_flush()
+
 
 
 

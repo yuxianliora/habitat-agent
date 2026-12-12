@@ -2003,6 +2003,11 @@ else:
                           if SAME_MODEL else ""))
             if _r["errs"]:
                 st.error("第二个模型报错：" + _r["errs"][0])
+            if _r.get("empties"):
+                with st.expander(f"第二个模型有 {len(_r['empties'])} 块一条都没抽到（点开看它回了什么）"):
+                    for _e in _r["empties"][:5]:
+                        st.markdown(f"**第 {_e['seq']} 块**（{_e['len']} 字）原始回复：")
+                        st.code(_e["raw"] or "（空）", language="text")
             _tab = ([{"哪边抽到的": "只有主模型", "主语": s,
                       "关系": ontology.REL_LABEL.get(rel, rel), "宾语": o}
                      for s, rel, o in _r["only_main"][:20]]

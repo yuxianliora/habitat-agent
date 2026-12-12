@@ -43,6 +43,8 @@ REL_SCHEMA: dict[str, tuple[set, set]] = {
 }
 
 REL_LABEL: dict[str, str] = {rel: spec.get("label", rel) for rel, spec in RELATIONS.items()}
+# 反过来：模型有时直接给中文关系名（“分布于”），这里能认回来
+REL_LABEL_REV: dict[str, str] = {v: k for k, v in REL_LABEL.items()}
 
 
 def _build_alias_index() -> dict[str, tuple[str, str]]:

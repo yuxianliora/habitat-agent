@@ -52,9 +52,17 @@ def cross_check(store, doc_ids: list[str], llm_cross, max_chunks: int = 8) -> di
     second: set[tuple[str, str, str]] = set()
     second_raw: dict[tuple[str, str, str], tuple[str, str, str]] = {}
     errs: list[str] = []
+    empties: list[dict] = []
     for ch in chunks:
         try:
-            for t in llm_cross.extract_triples(ch.get("text") or ""):
+            got = llm_cross.extract_triples(ch.get("text") or "")
+            if not got:
+                # 一条都没抽到最容易让人以为“模型很烂”，其实常常是它用了别的键名或回了句废话。
+                # 把原始回复留一小段给页面看，别再让人瞎猜。
+                raw = getattr(llm_cross, "last_raw", "") or ""
+                empties.append({"seq": ch.get("seq"), "raw": raw[:400],
+                                "len": len(ch.get("text") or "")})
+            for t in got:
                 if t.get("s_name") and t.get("o_name") and t.get("rel"):
                     k = _key(t["s_name"], t["rel"], t["o_name"])
                     second.add(k)
@@ -102,6 +110,6 @@ def cross_check(store, doc_ids: list[str], llm_cross, max_chunks: int = 8) -> di
         "only_second": _disp(only_second, False),
         "agree_rate": rate,
         "gold_pos": _disp(pos & union), "gold_neg": _disp(neg & union),
-        "errs": errs,
+        "errs": errs, "empties": empties,
     }
 

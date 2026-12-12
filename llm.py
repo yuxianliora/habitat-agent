@@ -290,15 +290,23 @@ class LLM:
         for t in out:
             if not isinstance(t, dict):
                 continue
-            s, o = t.get("s_name") or t.get("subject"), t.get("o_name") or t.get("object")
-            rel = t.get("rel") or t.get("relation")
+            # 不同模型给字段起的名不一样：s_name/rel/o_name、subject/predicate/object、甚至中文键，
+            # 都收。不然模型答对了、只是键名叫 predicate，我们这边就当成 0 条，白花钱还看不出原因。
+            s = t.get("s_name") or t.get("subject") or t.get("主语") or t.get("s")
+            o = t.get("o_name") or t.get("object") or t.get("宾语") or t.get("o")
+            rel = (t.get("rel") or t.get("relation") or t.get("predicate")
+                   or t.get("关系") or t.get("p"))
             if not (s and o and rel):
+                continue
+            rel = str(rel).strip()
+            rel = ontology.REL_LABEL_REV.get(rel, rel).strip().upper()
+            if not rel:
                 continue
             s_type, s_can = ontology.canonical_of(s)
             o_type, o_can = ontology.canonical_of(o)
             cleaned.append({"s_name": s_can, "s_type": s_type, "rel": rel,
                             "o_name": o_can, "o_type": o_type,
-                            "quote": (t.get("quote") or "").strip()})
+                            "quote": (t.get("quote") or t.get("依据") or "").strip()})
         return cleaned
 
     def judge_nli(self, premise: str, hypothesis: str) -> str:

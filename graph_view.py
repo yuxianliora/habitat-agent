@@ -364,6 +364,8 @@ def build_payload(store, seeds: list[str] | None = None, max_nodes: int = 900,
     _layout(nodes, [{"s": e["s_name"], "o": e["o_name"]} for e in edges], box_w, box_h)
 
     node_edges = []
+    chunk_pool: dict[str, str] = {}
+    lit_pool: dict[str, str] = {}
     for e in edges:
         if e["s_name"] not in names or e["o_name"] not in names:
             continue
@@ -372,6 +374,25 @@ def build_payload(store, seeds: list[str] | None = None, max_nodes: int = 900,
         conf = float(e.get("confidence") or 0)
         quotes = [(claims.get(i) or {}).get("quote") or "" for i in ids]
         docs = {(claims.get(i) or {}).get("doc_id") or "" for i in ids}
+        ev = []
+        for cid in ids[:4]:
+            c = claims.get(cid) or {}
+            chid = c.get("chunk_id") or ""
+            if chid and chid not in chunk_pool:
+                chunk_pool[chid] = (store.get_chunk(chid) or {}).get("text") or ""
+            did = c.get("doc_id") or ""
+            if did and did not in lit_pool:
+                lit_pool[did] = (store.get_literature(did) or {}).get("title") or ""
+            ev.append({
+                "q": (c.get("quote") or "")[:400],
+                "cid": chid,
+                "a": int(c.get("char_start") or -1),
+                "b": int(c.get("char_end") or -1),
+                "doc": (lit_pool.get(did) or "")[:90],
+                "page": c.get("page"),
+                "lv": c.get("evidence_level") or "",
+                "st": c.get("review_status") or "",
+            })
         node_edges.append({
             "s": e["s_name"], "o": e["o_name"], "rel": e["rel"],
             "rel_label": _rel_label(e["rel"]), "conf": round(conf, 2),
@@ -380,12 +401,14 @@ def build_payload(store, seeds: list[str] | None = None, max_nodes: int = 900,
             "pending": e.get("_status") == "pending",
             "dashed": conf < 0.75 or any(lv == "L2" for lv in levels),
             "quote": next((q for q in quotes if q), "")[:110],
+            "ev": ev,
         })
 
     legend = [{"label": v[0], "color": v[1]} for k, v in TYPE_STYLE.items()
               if any(n["type"] == k for n in nodes)]
     return {
         "nodes": nodes, "edges": node_edges, "legend": legend,
+        "chunks": chunk_pool,
         "truncated": truncated, "box": {"w": int(box_w), "h": int(box_h)},
         "stats": {"nodes": len(nodes), "edges": len(node_edges),
                   "solid": sum(1 for e in node_edges if not e["dashed"] and not e["pending"]),
@@ -466,7 +489,7 @@ _HTML = """<!DOCTYPE html>
   #zoom button { width:32px; height:32px; border-radius:8px; border:1px solid #d6dee7;
                  background:#fff; font-size:15px; cursor:pointer; color:#3d4c5c; }
   #zoom button:hover { background:#f3f7fb; }
-  #panel { position:absolute; right:12px; top:56px; width:280px; max-height:72%;
+  #panel { position:absolute; right:12px; top:56px; width:340px; max-height:76%;
            overflow:auto; background:rgba(255,255,255,.97); border:1px solid #e3e8ee;
            border-radius:10px; padding:12px; font-size:12.5px; display:none; line-height:1.55; }
   #panel h3 { margin:0 0 8px; font-size:14px; }
@@ -474,6 +497,14 @@ _HTML = """<!DOCTYPE html>
                 color:#4a5a6a; margin-left:6px; font-size:11px; }
   #panel .rel { margin:6px 0; padding-left:8px; border-left:2px solid #e3e8ee; }
   #panel .q { color:#6b7885; font-size:11.5px; }
+  #panel .evbtn { display:inline-block; margin-top:4px; font-size:11.5px; color:#2b6cb0; cursor:pointer; }
+  #panel .evbtn:hover { text-decoration:underline; }
+  #panel .ev1 { margin:6px 0; }
+  #panel .evmeta { font-size:11px; color:#8a97a5; margin-bottom:3px; }
+  #panel .evtext { max-height:180px; overflow:auto; background:#fbfcfd; border:1px solid #e8edf2;
+                   border-radius:7px; padding:7px 9px; font-size:11.8px; line-height:1.75;
+                   white-space:pre-wrap; }
+  #panel .evtext mark { background:#FFE066; padding:0 1px; }
   #panel .close { float:right; cursor:pointer; color:#8a97a5; }
   #empty { position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
            color:#8a97a5; font-size:14px; text-align:center; }
@@ -593,6 +624,32 @@ function clearFocus() {
   DATA.nodes.forEach(n => nodeEls[n.id].classList.remove('dim','hot','hit'));
   DATA.edges.forEach(e => { e._el.classList.remove('hot'); e._t.classList.toggle('show', LABELS_ON); });
   panel.style.display = 'none';
+  curAdj = [];
+}
+let curAdj = [];
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
+function evHtml(ev) {
+  const t = (DATA.chunks || {})[ev.cid] || '';
+  const q = ev.q || '';
+  let body;
+  if (!t) {
+    body = '<i>这篇没存原文，只能看抽出来的这句：</i><br>' + esc(q);
+  } else {
+    let a = ev.a, b = ev.b, ok = (a >= 0 && b > a && b <= t.length && t.slice(a, b).trim() === q.trim());
+    if (!ok && q) { const k = t.indexOf(q); if (k >= 0) { a = k; b = k + q.length; ok = true; } }
+    body = ok ? esc(t.slice(0, a)) + '<mark>' + esc(t.slice(a, b)) + '</mark>' + esc(t.slice(b)) : esc(t);
+  }
+  return '<div class="ev1"><div class="evmeta">' + esc(ev.doc || '未知文献') +
+    (ev.page ? '　第 ' + ev.page + ' 页' : '') +
+    (ev.lv ? '　<span class="tag">' + esc(ev.lv) + '</span>' : '') +
+    '</div><div class="evtext">' + body + '</div></div>';
+}
+function toggleEv(i) {
+  const e = curAdj[i]; if (!e) return;
+  const box = document.getElementById('evw_' + i); if (!box) return;
+  if (box.dataset.on === '1') { box.style.display = 'none'; box.dataset.on = '0'; return; }
+  if (box.dataset.built !== '1') { box.innerHTML = (e.ev || []).map(evHtml).join(''); box.dataset.built = '1'; }
+  box.style.display = 'block'; box.dataset.on = '1';
 }
 function focusNode(id) {
   clearFocus();
@@ -603,15 +660,19 @@ function focusNode(id) {
   });
   DATA.nodes.forEach(n => { if (!neigh.has(n.id)) nodeEls[n.id].classList.add('dim'); });
   const n = nodes[id];
-  const rows = (adj[id] || []).map(e => {
+  curAdj = adj[id] || [];
+  const rows = curAdj.map((e, i) => {
     const other = e.s === id ? e.o : e.s;
     const arrow = e.s === id ? '→' : '←';
+    const hasEv = e.ev && e.ev.length;
     return `<div class="rel"><b>${arrow} ${e.rel_label} ${other}</b>
       <span class="tag">置信度 ${e.conf}</span><span class="tag">${e.claims} 条证据</span>
       ${e.docs ? `<span class="tag">${e.docs} 篇文献</span>` : ''}
       ${e.pending ? '<span class="tag" style="background:#fdf3e6;color:#b8721f">待审，未采信</span>' : ''}
       ${e.dashed && !e.pending ? '<span class="tag">证据偏弱</span>' : ''}
-      ${e.quote ? `<div class="q">「${e.quote}」</div>` : ''}</div>`;
+      ${e.quote ? `<div class="q">「${e.quote}」</div>` : ''}
+      ${hasEv ? `<div class="evbtn" onclick="event.stopPropagation();toggleEv(${i})">看原文（${e.ev.length} 条证据）▾</div>
+      <div id="evw_${i}" style="display:none"></div>` : ''}</div>`;
   }).join('');
   panel.innerHTML = `<span class="close" onclick="clearFocus()">✕</span>
     <h3>${n.label}<span class="tag" style="background:${n.color}22;color:${n.color}">${n.tlabel}</span></h3>

@@ -526,7 +526,7 @@ st.sidebar.checkbox("英文自动翻成中文（整站生效；翻过的记住�
                     value=True, key="zh_auto")
 if st.session_state.get("page") == "决策报告":
     st.session_state["page"] = "问图谱"
-_PAGES = ["文献管理", "体检与审核", "知识图谱", "问图谱"]
+_PAGES = ["问图谱", "知识图谱", "文献管理", "体检与审核"]
 _qp = None
 try:
     _qp = st.query_params.get("p")

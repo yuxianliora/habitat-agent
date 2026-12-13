@@ -222,6 +222,26 @@ class Neo4jStore:
         )
         return [r["e"] for r in rows]
 
+    def approved_evidence(self, limit: int = 800) -> list[dict]:
+        rows = self._run(
+            f"""MATCH (e:{L('Evidence')})
+                WHERE e.status = 'approved'
+                RETURN e{{.*}} AS e
+                LIMIT $limit""",
+            limit=int(limit),
+        )
+        return [r["e"] for r in rows]
+
+    def list_pending(self, limit: int = 200) -> list[dict]:
+        rows = self._run(
+            f"""MATCH (e:{L('Evidence')})
+                WHERE e.status = 'pending'
+                RETURN e{{.*}} AS e
+                LIMIT $limit""",
+            limit=int(limit),
+        )
+        return [r["e"] for r in rows]
+
     def coverage(self) -> dict:
         """证据覆盖条的数据：本地、同林型、外推、已驳回各几条。"""
         rows = self._run(

@@ -198,6 +198,18 @@ class SQLiteStore:
                 out.add(d["file"])
         return out
 
+    def approved_evidence(self, limit: int = 800) -> list[dict]:
+        with self._conn() as c:
+            rs = c.execute("SELECT payload FROM evidence WHERE status='approved' "
+                           "ORDER BY rowid DESC LIMIT ?", (limit,)).fetchall()
+        return [json.loads(r["payload"]) for r in rs]
+
+    def list_pending(self, limit: int = 200) -> list[dict]:
+        with self._conn() as c:
+            rs = c.execute("SELECT payload FROM evidence WHERE status='pending' "
+                           "ORDER BY rowid DESC LIMIT ?", (limit,)).fetchall()
+        return [json.loads(r["payload"]) for r in rs]
+
     def annotate(self, evidence_id: str, status: str, reviewer: str = "",
                  note: str = "") -> None:
         if status not in ("approved", "rejected", "pending", "conflict"):

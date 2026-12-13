@@ -88,7 +88,11 @@ def build_items(store, patch: dict, problems: list[dict],
     exclude_demo=True 时，演示证据不参与结论，避免把“演示”当“真实”。
     """
     items = []
+    # 问题侧证据：只说“这个指标确实有问题”，没有措施。用来支撑诊断，不冒充措施效果。
+    pool = store.approved_evidence(800) if hasattr(store, "approved_evidence") else []
     for prob in problems:
+        prob_ev = [c for c in pool
+                   if c.get("outcome") == prob["target_indicator"] and not c.get("measure")][:5]
         rows = store.list_decisions(prob["uid"])
         all_ids: list[str] = []
         for r in rows:
@@ -147,6 +151,7 @@ def build_items(store, patch: dict, problems: list[dict],
                 "migration_level": None,
                 "status": "无证据",
                 "evidence": [],
+                "problem_evidence": prob_ev,
                 "rejected_count": 0,
                 "gap": prob["gap"],
                 "search_hint": f"{prob['measure']} {prob['name']} 海南长臂猿",
@@ -161,6 +166,7 @@ def build_items(store, patch: dict, problems: list[dict],
             "problem": prob["name"],
             "problem_uid": prob["uid"],
             "gap": prob["gap"],
+            "problem_evidence": prob_ev,
             "alternatives": candidates[1:],
         })
         items.append(top)

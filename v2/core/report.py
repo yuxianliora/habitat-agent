@@ -155,6 +155,10 @@ def render(patch: dict, row: dict, problems: list[dict], items: list[dict],
         lines.append(f"- **风险**：{it['risk']}")
         grade_note = _reasons(ev0 or {})
         lines.append(f"- **把握度**：{it['grade']}" + (f"（{grade_note}）" if grade_note else ""))
+        pe = it.get("problem_evidence") or []
+        if pe:
+            lines.append(f"- **问题侧证据**：{len(pe)} 条支持“{it['problem']}”存在"
+                         f"（{pe[0].get('title', '')}），仅用于诊断，不代表措施有效")
         lines.append(f"- **反证**：{_counter_text(it['evidence'])}")
         if it["evidence"]:
             lines.append("- **证据链**：")

@@ -1,8 +1,10 @@
-r"""一屏界面：一个框、两个按钮、一条覆盖条、几张答案卡。
+r"""一屏界面：问一块地出报告，传一篇 PDF 建库。
 
 跑法（在项目根）：
     $env:PYTHONPATH='E:\pylibs'
     streamlit run v2\app.py
+
+Key 只在内存里用：页面上填，刷新即失，不写文件、不进仓库。
 """
 from __future__ import annotations
 
@@ -16,8 +18,8 @@ ROOT = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, "E:/pylibs")
 
-from core import config, decide, report, search_links   # noqa: E402
-from core.store import get_store                        # noqa: E402
+from core import config, decide, extract_llm, report, search_links  # noqa: E402
+from core.store import get_store                                    # noqa: E402
 
 st.set_page_config(page_title="海南长臂猿生境修复", page_icon="🌿", layout="wide")
 
@@ -37,6 +39,26 @@ def _badge(status: str) -> str:
 
 def _grade_icon(g: str) -> str:
     return {"高": "🟢", "中": "🟡", "低": "🟠", "极低": "🔴"}.get(g, "⚪")
+
+
+def _key_box() -> None:
+    """模型钥匙：填了就用，不落盘。"""
+    with st.sidebar:
+        st.subheader("模型钥匙")
+        k = st.text_input(
+            "DeepSeek API Key", type="password", key="ui_key",
+            help="只在本次会话内存里用，不写文件、不进仓库。换设备或刷新页面要重新输入。",
+        )
+        if k.strip():
+            config.LLM_API_KEY = k.strip()
+            config.LLM_MODE = "openai"
+            st.success("已接入：抽卡用这把 key")
+        elif config.LLM_API_KEY:
+            st.info("已从服务端配置读到 key，可以直接抽卡")
+        else:
+            st.warning("没填 key：能看已有库、能出报告，不能抽新文献")
+        st.divider()
+        st.caption(config.describe())
 
 
 def run_one(store, patch_name: str, rows: list[dict]) -> dict:
@@ -96,6 +118,13 @@ def render_cards(store, items: list[dict]) -> None:
                 st.markdown(f"**状态：{_badge(it['status'])}　{_grade_icon(it['grade'])} 把握度 {it['grade']}**")
                 st.markdown(f"**结论**：在{it['condition']}条件下，{it['grade']}把握度证据支持"
                             f"“{it['measure']}”用于应对“{it['problem']}”；超出该条件时可能无效。")
+            pe = it.get("problem_evidence") or []
+            if pe:
+                with st.expander(f"问题侧证据（{len(pe)} 条）：证明问题存在，不等于措施有效"):
+                    for c in pe:
+                        st.markdown(f"> {(c.get('quote') or '')[:300]}")
+                        st.caption(f"{c.get('title', '')}（{c.get('year', '')}，"
+                                   f"{c.get('locator') or '位置未标'}）")
             st.markdown(f"**效果量**：{it['effect']}　|　**见效**：{it['time_to_effect']}　|　"
                         f"**成本**：{it['cost']}　|　**风险**：{it['risk']}")
             if it["evidence"]:
@@ -142,23 +171,13 @@ def render_search(patch_name: str) -> None:
             st.success("已记入检索账本。命中数回填后，反证完整率才会算数。")
 
 
-def main() -> None:
-    try:
-        store = _store()
-    except Exception as e:
-        st.error(f"连不上图库：{e}")
-        st.info("检查 Neo4j 是否启动、密码是否正确（环境变量 NEO4J_PASSWORD）。")
-        st.stop()
-
-    st.title("🌿 海南长臂猿生境修复 · 证据决策")
-    st.caption("每条结论带 PECO、效果量、迁移距离、把握度和反证；没有证据就写没有证据。")
-
+def page_ask(store) -> None:
     rows = decide.load_survey()
     names = [p["name"] for p in config.PATCHES]
 
     c1, c2, c3, c4 = st.columns([1, 3, 1, 1])
     patch_name = c1.selectbox("斑块", names)
-    query = c2.text_input("你要问什么", value="这块地现在该修什么？")
+    c2.text_input("你要问什么", value="这块地现在该修什么？")
     run = c3.button("生成修复方案", type="primary", use_container_width=True)
     gap_only = c4.button("只看缺口", use_container_width=True)
 
@@ -168,7 +187,7 @@ def main() -> None:
 
     res = st.session_state.get("result")
     if not res:
-        st.info("选一个斑块，点“生成修复方案”。第一次跑会读到演示数据。")
+        st.info("选一个斑块，点“生成修复方案”。")
         render_search(patch_name)
         return
     if res.get("error"):
@@ -204,6 +223,104 @@ def main() -> None:
         st.code(f"运行号 {res['run_id']}\n{config.describe()}", language="text")
 
     render_search(patch_name)
+
+
+def page_upload(store) -> None:
+    st.caption("一篇 PDF 进来：抽文本 → 模型按 PECO 抽卡 → 程序逐字校验原句 → 入图待审。"
+               "点“采纳”之后才会进报告。")
+
+    up = st.file_uploader("把 PDF 拖进来", type=["pdf"])
+    c1, c2, c3 = st.columns([3, 1, 2])
+    title = c1.text_input("题名（照 PDF 首页抄）", key="up_title")
+    year = c2.number_input("年份", min_value=1900, max_value=2100, value=2025, step=1, key="up_year")
+    doi = c3.text_input("DOI（没有就空着）", key="up_doi")
+
+    if up is not None and st.button("开始抽卡", type="primary"):
+        data = up.getvalue()
+        bar = st.progress(0.0, text="解析 PDF…")
+        try:
+            pages = extract_llm.pdf_pages(data)
+        except Exception as e:
+            bar.empty()
+            st.error(f"PDF 打不开：{e}")
+            return
+
+        def prog(i: int, n: int, label: str) -> None:
+            bar.progress(min(i / max(n, 1), 1.0), text=f"抽第 {i}/{n} 段（{label}）")
+
+        res = extract_llm.extract(
+            pages, store,
+            {"title": title or pathlib.Path(up.name).stem, "year": int(year), "doi": doi,
+             "source_type": "journal", "file": up.name, "raw": data},
+            config.LLM_API_KEY, progress=prog,
+        )
+        bar.empty()
+        st.session_state["up_res"] = res
+        if not res.get("error"):
+            st.session_state["result"] = None  # 库变了，旧报告作废
+
+    res = st.session_state.get("up_res")
+    if res:
+        if res.get("error"):
+            st.error(res["error"])
+        else:
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("页数", res["pages"])
+            m2.metric("文字", f"{res['chars']:,}")
+            m3.metric("抽到并通过校验", len(res["kept"]))
+            m4.metric("丢弃", len(res["dropped"]))
+            if res["kept"]:
+                st.success(f"已入库 {len(res['kept'])} 条，状态“待审”。在下面逐条采纳后才会进报告。")
+            else:
+                st.warning("一条都没过校验。多半是这份 PDF 没有可抽的措施/指标句，换一篇或换问法。")
+            if res["dropped"]:
+                with st.expander(f"丢弃明细（{len(res['dropped'])} 条）"):
+                    for reason, snippet in res["dropped"][:40]:
+                        st.markdown(f"- **{reason}**｜{snippet or '—'}")
+
+    st.divider()
+    pend = store.list_pending(limit=120) if hasattr(store, "list_pending") else []
+    st.subheader(f"待审证据（{len(pend)} 条）")
+    if not pend:
+        st.caption("没有待审证据。上传并抽卡后会出现在这里。")
+        return
+    for c in pend:
+        with st.container(border=True):
+            st.markdown(f"> {(c.get('quote') or '')[:300]}")
+            st.caption(f"{c.get('title', '')}（{c.get('year', '')}，{c.get('locator') or '位置未标'}）"
+                       f"｜{c.get('measure') or '—'} → {c.get('outcome') or '—'}"
+                       f"｜角色 {c.get('evidence_role', '')}｜效果量 {c.get('effect_value') or '未报告'}")
+            b1, b2, b3 = st.columns([1, 1, 3])
+            eid = c["evidence_id"]
+            if b1.button("采纳", key=f"ok_{eid}", type="primary"):
+                store.annotate(eid, "approved", "我", "")
+                st.rerun()
+            note = b3.text_input("驳回理由", key=f"rn_{eid}", label_visibility="collapsed",
+                                 placeholder="驳回要写一句理由")
+            if b2.button("驳回", key=f"no_{eid}"):
+                if not note.strip():
+                    st.error("驳回必须写理由，否则系统记不住为什么。")
+                else:
+                    store.annotate(eid, "rejected", "我", note.strip())
+                    st.rerun()
+
+
+def main() -> None:
+    try:
+        store = _store()
+    except Exception as e:
+        st.error(f"连不上库：{e}")
+        st.stop()
+
+    st.title("🌿 海南长臂猿生境修复 · 证据决策")
+    st.caption("每条结论带 PECO、效果量、迁移距离、把握度和反证；没有证据就写没有证据。")
+    _key_box()
+
+    tab_ask, tab_up = st.tabs(["问这块地（出报告）", "传文献（建库）"])
+    with tab_ask:
+        page_ask(store)
+    with tab_up:
+        page_upload(store)
 
 
 if __name__ == "__main__":

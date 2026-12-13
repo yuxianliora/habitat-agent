@@ -2131,7 +2131,8 @@ else:
 
         if _bad:
             st.error("**结论：现在还别拿去用。** 这几项红灯：" + "、".join(r[0] for r in _bad)
-                     + "。往下点「一键整改」修，再体检一次；灯变绿再写进论文。")
+                     + "。能一键改的，往下点「一键整改」；改不了的那几项，按下面每一条写的去点。"
+                     "改完再体检一次，灯变绿再写进论文。")
         elif _warn:
             st.warning("**结论：能用，但有小毛病。** 黄灯：" + "、".join(r[0] for r in _warn)
                        + "。不改也能跑，但答辩时很可能被问到，改了更稳。")
@@ -2184,10 +2185,15 @@ else:
         _ids_j = [j["claim_id"] for j in (_j["judged"] if _j else []) if j["verdict"] == "不支持"]
         _n_auto = len(_ids_q) + len(_ids_l) + len(set(_ids_j))
         if _n_auto:
+            _acts = []
+            if _ids_q:
+                _acts.append(f"- 作废 **{len(_ids_q)} 条**：原话在原文里搜不到，等于编的")
+            if _ids_l:
+                _acts.append(f"- 补 **{len(_ids_l)} 条**：等级空着，统一补成「含糊」，只补不改结论")
+            if set(_ids_j):
+                _acts.append(f"- 作废 **{len(set(_ids_j))} 条**：裁判判「原文不支持」，等于把原文读反了")
             st.markdown("**一键整改**：下面这些是机器百分之百能确定的，不用你判断——")
-            st.markdown(f"- 作废 **{len(_ids_q)} 条**：原话在原文里搜不到，等于编的\n"
-                        f"- 补 **{len(_ids_l)} 条**：等级空着，统一补成「含糊」，只补不改结论\n"
-                        f"- 作废 **{len(set(_ids_j))} 条**：裁判判「原文不支持」，等于把原文读反了")
+            st.markdown("\n".join(_acts))
             st.caption("注意：作废会让图谱少几条边，这是正常的——宁可少，不要假。")
             if st.button(f"就改这 {_n_auto} 处", key="health_fix", type="primary"):
                 for cid in _ids_q:

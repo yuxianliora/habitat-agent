@@ -37,90 +37,103 @@ def _style(etype: str) -> tuple[str, str]:
 
 # ---------------------------------------------------------------- 布局
 
-# 分区布局：同一类型的实体固定待在同一块地盘里。
-# 物种放正中间（几乎每篇文献都连着它），其余六类绕着它排一圈。
-_GROUP_ORDER = ["Species", "Location", "HabitatPatch", "FoodPlant", "Threat", "Measure", "Indicator"]
+# 同心环：从里到外一层一层分开。
+# 最里面是这事儿的主角（物种），第二圈是它待的地方（地点、生境斑块），
+# 最外圈是间接相关的（吃的东西、威胁、人的措施、监测指标）。
+_LAYERS = [
+    ["Species"],
+    ["Location", "HabitatPatch"],
+    ["FoodPlant", "Threat", "Measure", "Indicator"],
+]
+_AX, _AY = 1.42, 0.86
 
 
-def _place_ring(items: list[dict], cx: float, cy: float, r: float,
-                out: dict[str, tuple[float, float]]) -> None:
-    """把一组节点均匀摆在一个圈上；只有一个就摆圆心。"""
-    k = len(items)
-    if k == 1:
-        out[items[0]["id"]] = (cx, cy)
-        return
-    for i, nd in enumerate(items):
-        a = -math.pi / 2 + 2 * math.pi * i / k
-        out[nd["id"]] = (cx + r * math.cos(a), cy + r * math.sin(a))
+def _layout_concentric(nodes: list[dict], width: float, height: float) -> dict:
+    """同心环布局：每层一圈，同一层的类型各占一段弧，同类节点在弧上排开。
 
-
-def _layout_grouped(nodes: list[dict], width: float, height: float) -> list[dict]:
-    """按实体类型分区。返回每块地盘的位置和大小，前端画成带名字的圈。"""
+    返回环的半径和类型名位置，前端把环画成虚线椭圆、名字写在弧中间。
+    """
     by: dict[str, list[dict]] = {}
     for nd in nodes:
         by.setdefault(nd.get("type") or "Other", []).append(nd)
-    order = [t for t in _GROUP_ORDER if t in by] + [t for t in by if t not in _GROUP_ORDER]
-    for t in order:
+    for t in by:
         by[t].sort(key=lambda x: -x["deg"])
 
-    # 物种最多 6 个时放中间当圆心；太多就跟着一起排外圈
-    hub = "Species" if "Species" in by and len(by["Species"]) <= 6 else None
-    ring = [t for t in order if t != hub]
-
-    def gsize(k: int) -> float:
-        return 0.30 + 0.48 * math.sqrt(k)
+    layers: list[list[str]] = []
+    for grp in _LAYERS:
+        ts = [t for t in grp if t in by]
+        if ts:
+            layers.append(ts)
+    known = {t for grp in _LAYERS for t in grp}
+    rest = [t for t in by if t not in known]
+    if rest:
+        layers.append(rest)
+    if not layers:
+        layers = [list(by)]
 
     pos: dict[str, tuple[float, float]] = {}
-    groups: list[dict] = []
-    base_r = 0.0
-    if hub:
-        base_r = gsize(len(by[hub]))
-        _place_ring(by[hub], 0.0, 0.0, base_r * 0.62, pos)
-        groups.append({"type": hub, "cx": 0.0, "cy": 0.0, "r": base_r})
-    m = max(len(ring), 1)
-    gmax = max([gsize(len(by[t])) for t in ring], default=0.5)
-    radius = (base_r + 0.42 + gmax) if hub else max(gmax * 2.0, 1.2)
-    for i, t in enumerate(ring):
-        rg = gsize(len(by[t]))
-        a = -math.pi / 2 + 2 * math.pi * i / m
-        cx, cy = radius * math.cos(a), radius * math.sin(a)
-        _place_ring(by[t], cx, cy, rg * 0.66, pos)
-        groups.append({"type": t, "cx": cx, "cy": cy, "r": rg})
+    rings: list[float] = []
+    labels: list[dict] = []
+    prev_r = 0.0
 
-    # 画布是横的：横向拉宽、纵向压扁，省得左右一大片白、上下挤成一坨
-    ax, ay = 1.16, 0.95
+    for li, types in enumerate(layers):
+        k_all = sum(len(by[t]) for t in types)
+        if li == 0:
+            r = 0.62 if k_all <= 2 else 0.22 * k_all + 0.30
+        else:
+            # 一圈上摆 k 个点，短轴方向也得留够间距，所以半径至少这么大
+            need = k_all / (2 * math.pi * _AY) * 1.05
+            r = max(prev_r + 1.20, need)
+        rings.append(r)
+
+        n_types = len(types)
+        gap = 0.12 * n_types if n_types > 1 else 0.0
+        usable = 2 * math.pi - gap
+        start = -math.pi / 2
+        for t in types:
+            items = by[t]
+            span = usable * len(items) / k_all
+            if li == 0 and k_all == 1:
+                # 正中间只有一个主角，就摆在圆心，别让它歪到一边
+                pos[items[0]["id"]] = (0.0, 0.0)
+                label, color = _style(t)
+                labels.append({"text": label, "n": 1, "color": color, "a": -math.pi / 2, "r": r})
+                continue
+            for i, nd in enumerate(items):
+                a = start + span * (i + 0.5) / len(items)
+                pos[nd["id"]] = (r * math.cos(a), r * math.sin(a))
+            label, color = _style(t)
+            labels.append({"text": label, "n": len(items), "color": color,
+                           "a": start + span / 2, "r": r})
+            start += span + gap / max(len(types), 1)
+        prev_r = r
+
+    # 画布是横的：横向拉开、纵向压扁
     for k in list(pos):
-        pos[k] = (pos[k][0] * ax, pos[k][1] * ay)
-    for g in groups:
-        g["cx"] *= ax
-        g["cy"] *= ay
-        g["rx"] = g["r"] * ax
-        g["ry"] = g["r"] * ay
-
-    pad_x, pad_top, pad_bottom = 44.0, 54.0, 96.0
-    xs = [p[0] for p in pos.values()] + [g["cx"] - g["rx"] for g in groups] + [g["cx"] + g["rx"] for g in groups]
-    ys = [p[1] for p in pos.values()] + [g["cy"] - g["ry"] for g in groups] + [g["cy"] + g["ry"] for g in groups]
-    minx, maxx, miny, maxy = min(xs), max(xs), min(ys), max(ys)
-    spanx = (maxx - minx) or 1.0
-    spany = (maxy - miny) or 1.0
-    s = min((width - 2 * pad_x) / spanx, (height - pad_top - pad_bottom) / spany)
-    midx, midy = (minx + maxx) / 2, (miny + maxy) / 2
-    cy_canvas = pad_top + (height - pad_top - pad_bottom) / 2
+        pos[k] = (pos[k][0] * _AX, pos[k][1] * _AY)
+    rmax = rings[-1]
+    pad_x, pad_top, pad_bottom = 52.0, 64.0, 104.0
+    s = min((width - 2 * pad_x) / (2 * rmax * _AX),
+            (height - pad_top - pad_bottom) / (2 * rmax * _AY))
+    cx, cy = width / 2, pad_top + (height - pad_top - pad_bottom) / 2
     for nd in nodes:
         x, y = pos.get(nd["id"], (0.0, 0.0))
-        nd["x"] = round(width / 2 + (x - midx) * s, 1)
-        nd["y"] = round(cy_canvas + (y - midy) * s, 1)
-    out_groups = []
-    for g in groups:
-        label, color = _style(g["type"])
-        cnt = len(by[g["type"]])
-        out_groups.append({
-            "type": g["type"], "label": label, "color": color, "n": cnt,
-            "cx": round(width / 2 + (g["cx"] - midx) * s, 1),
-            "cy": round(cy_canvas + (g["cy"] - midy) * s, 1),
-            "rx": round(g["rx"] * s, 1), "ry": round(g["ry"] * s, 1),
-        })
-    return out_groups
+        nd["x"] = round(cx + x * s, 1)
+        nd["y"] = round(cy + y * s, 1)
+
+    out_rings = [{"rx": round(r * _AX * s, 1), "ry": round(r * _AY * s, 1)} for r in rings]
+    out_labels = []
+    for lb in labels:
+        lx = lb["r"] * math.cos(lb["a"]) * _AX
+        ly = lb["r"] * math.sin(lb["a"]) * _AY
+        if lb["r"] == rings[0]:
+            # 最里面那圈的名字放到圈的正上方，别压住圆心那个主角
+            out_labels.append({"text": lb["text"], "n": lb["n"], "color": lb["color"],
+                               "x": round(cx, 1), "y": round(cy - rings[0] * _AY * s - 9, 1)})
+            continue
+        out_labels.append({"text": lb["text"], "n": lb["n"], "color": lb["color"],
+                           "x": round(cx + lx * s, 1), "y": round(cy + ly * s, 1)})
+    return {"cx": round(cx, 1), "cy": round(cy, 1), "rings": out_rings, "labels": out_labels}
 
 
 def _components(nodes: list[dict], edges: list[dict]) -> tuple[list[list[str]], dict]:
@@ -237,13 +250,13 @@ def _layout(nodes: list[dict], edges: list[dict], width: float = 1080, height: f
     """
     n = len(nodes)
     if n == 0:
-        return []
+        return {}
     if n == 1:
         nodes[0]["x"], nodes[0]["y"] = width / 2, height / 2
-        return []
+        return {}
     kinds = {nd.get("type") for nd in nodes}
     if n <= 80 and len(kinds) >= 3:
-        return _layout_grouped(nodes, width, height)
+        return _layout_concentric(nodes, width, height)
 
     deg: dict[str, int] = {}
     for e in edges:
@@ -357,7 +370,7 @@ def _layout(nodes: list[dict], edges: list[dict], width: float = 1080, height: f
         x, y = pos.get(nd["id"], (0.0, 0.0))
         nd["x"] = round(width / 2 + (x - midx) * s, 1)
         nd["y"] = round(cy_canvas + (y - midy) * s, 1)
-    return []
+    return {}
 
 
 # ---------------------------------------------------------------- 取数
@@ -455,7 +468,7 @@ def build_payload(store, seeds: list[str] | None = None, max_nodes: int = 900,
             "deg": d, "r": round(base_r + k_r * math.sqrt(d), 1),
             "fs": round(10.8 + min(4.2, 1.7 * math.sqrt(d)), 1),
         })
-    groups = _layout(nodes, [{"s": e["s_name"], "o": e["o_name"]} for e in edges], box_w, box_h)
+    zones = _layout(nodes, [{"s": e["s_name"], "o": e["o_name"]} for e in edges], box_w, box_h)
 
     node_edges = []
     chunk_pool: dict[str, str] = {}
@@ -501,7 +514,7 @@ def build_payload(store, seeds: list[str] | None = None, max_nodes: int = 900,
     legend = [{"label": v[0], "color": v[1]} for k, v in TYPE_STYLE.items()
               if any(n["type"] == k for n in nodes)]
     return {
-        "nodes": nodes, "edges": node_edges, "legend": legend, "groups": groups,
+        "nodes": nodes, "edges": node_edges, "legend": legend, "zones": zones,
         "chunks": chunk_pool,
         "truncated": truncated, "box": {"w": int(box_w), "h": int(box_h)},
         "stats": {"nodes": len(nodes), "edges": len(node_edges),
@@ -546,8 +559,8 @@ _HTML = """<!DOCTYPE html>
   #stage { width:100%; height:100%; cursor:grab; }
   #stage.dragging { cursor:grabbing; }
   .edge { stroke:#ccd5df; stroke-width:1.2; fill:none; }
-  .zone { stroke-width:1.3; stroke-dasharray:6 5; fill-opacity:.05; stroke-opacity:.28; }
-  .zonelabel { font-size:11.5px; fill:#8d9aa8; }
+  .ring { fill:none; stroke:#dae2ea; stroke-width:1.3; stroke-dasharray:7 6; }
+  .ringlabel { font-size:11.5px; paint-order:stroke; stroke:#fff; stroke-width:3.5px; stroke-linejoin:round; }
   .edge.strong { stroke:#93a4b7; }
   .edge.dashed { stroke-dasharray:6 5; }
   .edge.pending { stroke:#ccd6e0; stroke-dasharray:3 4; }
@@ -643,12 +656,15 @@ function el(tag, attrs, parent) {
   return x;
 }
 let lblOn = DATA.edges.length <= 8;
-// 类型分区：同类实体圈在一块地盘里，圈子淡色打底、虚线描边，顶上写类型名
-(DATA.groups || []).forEach(g => {
-  el('ellipse', {cx:g.cx, cy:g.cy, rx:g.rx, ry:g.ry, class:'zone',
-                 fill:g.color, stroke:g.color}, gZones);
-  const t = el('text', {x:g.cx, y:g.cy - g.ry - 7, class:'zonelabel', 'text-anchor':'middle'}, gZones);
-  t.textContent = g.label;
+// 同心环：一层一圈，从里到外分开；类型名写在各自那段弧的中间
+const ZN = DATA.zones || {};
+(ZN.rings || []).forEach(rg => {
+  el('ellipse', {cx:ZN.cx, cy:ZN.cy, rx:rg.rx, ry:rg.ry, class:'ring'}, gZones);
+});
+(ZN.labels || []).forEach(lb => {
+  const t = el('text', {x:lb.x, y:lb.y, class:'ringlabel', 'text-anchor':'middle',
+                        fill:lb.color}, gZones);
+  t.textContent = lb.text + '　' + lb.n;
 });
 DATA.edges.forEach((e, i) => {
   const a = nodes[e.s], b = nodes[e.o];

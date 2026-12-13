@@ -189,7 +189,7 @@ def _layout(nodes: list[dict], edges: list[dict], width: float = 1080, height: f
     force: dict[str, list[float]] = {u: [0.0, 0.0] for u in pos}
     dense_graph = n <= 160
     k = 0.78 if dense_graph else 0.34
-    iters = 95 if dense_graph else 32
+    iters = 130 if dense_graph else 40
     pull = 0.011 if dense_graph else 0.018
     for it in range(iters):
         for f in force.values():
@@ -204,9 +204,9 @@ def _layout(nodes: list[dict], edges: list[dict], width: float = 1080, height: f
                     dx, dy, d2 = rnd.uniform(-1, 1), rnd.uniform(-1, 1), 1e-3
                 d = math.sqrt(d2)
                 # 只在挨太近时排斥，远了不管，免得整图被斥力撑开
-                if d > 1.45:
+                if d > 2.20:
                     continue
-                rep = min(k * k / max(d, 0.08), 0.30) * (1 - d / 1.45)
+                rep = min(k * k / max(d, 0.08), 0.30) * (1 - d / 2.20)
                 force[u][0] += dx / d * rep; force[u][1] += dy / d * rep
                 force[v][0] -= dx / d * rep; force[v][1] -= dy / d * rep
         for e in edges:
@@ -215,7 +215,7 @@ def _layout(nodes: list[dict], edges: list[dict], width: float = 1080, height: f
             a, b = pos[e["s"]], pos[e["o"]]
             dx, dy = a[0] - b[0], a[1] - b[1]
             d = math.hypot(dx, dy) or 1e-3
-            att = max(0.0, d - 1.05) * 0.45
+            att = max(0.0, d - 1.62) * 0.30
             force[e["s"]][0] -= dx / d * att; force[e["s"]][1] -= dy / d * att
             force[e["o"]][0] += dx / d * att; force[e["o"]][1] += dy / d * att
         for u in idx:

@@ -523,8 +523,16 @@ st.sidebar.checkbox("英文自动翻成中文（整站生效；翻过的记住�
                     value=True, key="zh_auto")
 if st.session_state.get("page") == "决策报告":
     st.session_state["page"] = "问图谱"
-page = st.sidebar.radio("功能", ["文献管理", "图谱审核", "知识图谱", "问图谱", "一键体检"],
-                        key="page")
+_PAGES = ["文献管理", "图谱审核", "知识图谱", "问图谱", "一键体检"]
+_qp = None
+try:
+    _qp = st.query_params.get("p")
+except Exception:
+    _qp = None
+if _qp in _PAGES and not st.session_state.get("_qp_done"):
+    st.session_state["page"] = _qp
+st.session_state["_qp_done"] = True
+page = st.sidebar.radio("功能", _PAGES, key="page")
 st.sidebar.caption(f"存储后端：{store.backend}　抽取模式：{client.mode}")
 st.sidebar.caption(ontology.describe())
 st.sidebar.caption(config.describe())
@@ -1709,17 +1717,17 @@ elif page == "知识图谱":
 
 # ================================================================== 图谱问答
 elif page == "问图谱":
-    st.header("直接问图谱")
-    st.caption("像跟豆包聊天一样问一句话：系统先从图谱里捞出相关的那一小块，再让模型只按这块内容回答，"
-               "并标出依据是哪条关系、哪句原文。检索不花钱，调模型才花钱。"
-               "往下拉还有一个用法：给它一块林子的数据，让它出带依据的处置报告。")
+    st.header("问图谱")
+    st.caption("像豆包一样聊：问一句，它只在图谱的关系和原文里找答案；也可以把监测数据表拖进来，"
+               "或者直接一句大白话说清地块情况，让它出一份带依据的处置报告。")
 
-    st.markdown("**花钱提示**：每问一句 = 1 次模型调用（DeepSeek，通常一两分钱）。"
-                "侧栏「哪些操作花钱？」里能看到自应用启动以来的累计调用次数。")
+    st.markdown("**花钱提示**：问一句 = 1 次模型调用（DeepSeek，通常一两分钱）；出报告按候选措施条数算。"
+                "侧栏「哪些操作花钱？」能看到自启动以来的累计次数。")
 
     hist = st.session_state.setdefault("qa_hist", [])
     if hist and st.button("清空对话"):
         st.session_state["qa_hist"] = []
+        st.session_state.pop("qa_pending", None)
         st.rerun()
 
     if not hist:
@@ -1728,186 +1736,191 @@ elif page == "问图谱":
         for i, ex in enumerate(ask.EXAMPLES):
             if cols[i % 2].button(ex, key=f"qa_ex_{i}"):
                 with st.spinner("正在查图谱、组织回答……"):
-                    hist.append({"q": ex, "r": ask.answer(store, ex, client)})
+                    hist.append({"kind": "ask", "q": ex, "r": ask.answer(store, ex, client)})
                 st.rerun()
 
-    for turn in hist:
-        with st.chat_message("user"):
-            st.markdown(turn["q"])
-        with st.chat_message("assistant"):
-            r = turn.get("r") or {}
-            if r.get("mode") == "empty":
-                st.warning(r.get("answer") or "没检索到相关内容。")
-            else:
-                st.markdown(r.get("answer") or "")
-                meta = []
-                if r.get("confidence"):
-                    meta.append(f"把握度：{r['confidence']}")
-                if r.get("used"):
-                    meta.append("引用：" + "、".join(r["used"]))
-                meta.append(f"检索到 {len(r.get('facts', []))} 条相关关系"
-                            f"（图谱共 {r.get('total_edges', 0)} 条）")
-                if r.get("seeds"):
-                    meta.append("命中实体：" + "、".join(r["seeds"][:5]))
-                st.caption("　·　".join(meta))
-                if r.get("gaps"):
-                    st.warning("图谱里还缺：" + r["gaps"])
-                if r.get("facts"):
-                    with st.expander(f"看依据（{len(r['facts'])} 条关系，带原文）"):
-                        for f in r["facts"]:
-                            tag = "　`待确认未确认`" if f["status"] == "pending" else ""
-                            st.markdown(f"**[{f['no']}] {f['s']} —{f['rel_label']}→ {f['o']}**"
-                                        f"　机器把握 {f['conf']}　"
-                                        f"{ {'L1': '很稳', 'L2': '含糊', 'reject': '废'}.get(f['level'], f['level']) }{tag}")
-                            if f.get("doc_title"):
-                                st.caption("来源：" + f["doc_title"])
-                            if f.get("quote"):
-                                st.markdown(f"> {f['quote']}")
-                                _fzh = zh_text(f["quote"])
-                                if _fzh:
-                                    st.caption("中文：" + _fzh)
-                sub = r.get("sub") or {}
-                if sub.get("nodes"):
-                    st.caption("这次回答用到的图谱部分（点节点能看它连到谁）：")
-                    st_html(graph_view.render_html(sub, height=360), height=380, scrolling=False)
+    def _draw_report(rpt, label, key):
+        st.markdown(f"**{label}：处置建议**")
+        if rpt["formal"]:
+            for m in rpt["formal"]:
+                st.success(f"正式措施：{m['measure']}　针对「{'、'.join(m['problem_labels'])}」")
+        else:
+            st.warning("这块地没有一条措施是全部过关的，下面只有参考意见。")
+        if rpt["reference"]:
+            with st.expander(f"只能当参考的（{len(rpt['reference'])} 条，没过全部校验）"):
+                for m in rpt["reference"]:
+                    st.warning(f"{m['measure']}　未通过：" + "；".join(m.get("fail_reasons", [])))
+        if rpt.get("traps"):
+            with st.expander(f"数据本身有问题（{len(rpt['traps'])} 条，先看这个）", expanded=True):
+                for a in rpt["traps"]:
+                    st.error(f"【{a['code']}｜{a['severity']}】{a['title']}\n\n"
+                             f"数据依据：{a['evidence']}\n\n处理建议：{a['action']}")
+        used = [m["measure"] for m in rpt["formal"] + rpt["reference"]]
+        if used:
+            sub = graph_view.build_payload(store, seeds=used)
+            if sub.get("nodes"):
+                with st.expander("这份报告走过的图谱路径（点节点看依据）"):
+                    st_html(graph_view.render_html(sub, height=430), height=450, scrolling=False)
+        with st.expander("完整报告正文"):
+            st.markdown(rpt["markdown"])
+        st.download_button("下载这份报告（Markdown）", data=rpt["markdown"],
+                           file_name=f"decision_{label}.md", mime="text/markdown",
+                           key=f"dl_{key}")
+
+    for _i, turn in enumerate(hist):
+        if turn.get("kind") == "msg":
+            with st.chat_message("assistant"):
+                st.markdown(turn.get("text") or "")
+        elif turn.get("kind") == "report":
+            with st.chat_message("assistant"):
+                _draw_report(turn["rpt"], turn["patch"], _i)
+        else:
+            with st.chat_message("user"):
+                st.markdown(turn["q"])
+            with st.chat_message("assistant"):
+                r = turn.get("r") or {}
+                if r.get("mode") == "empty":
+                    st.warning(r.get("answer") or "没检索到相关内容。")
+                else:
+                    st.markdown(r.get("answer") or "")
+                    meta = []
+                    if r.get("confidence"):
+                        meta.append(f"把握度：{r['confidence']}")
+                    if r.get("used"):
+                        meta.append("引用：" + "、".join(r["used"]))
+                    meta.append(f"检索到 {len(r.get('facts', []))} 条相关关系"
+                                f"（图谱共 {r.get('total_edges', 0)} 条）")
+                    if r.get("seeds"):
+                        meta.append("命中实体：" + "、".join(r["seeds"][:5]))
+                    st.caption("　·　".join(meta))
+                    if r.get("gaps"):
+                        st.warning("图谱里还缺：" + r["gaps"])
+                    if r.get("facts"):
+                        with st.expander(f"看依据（{len(r['facts'])} 条关系，带原文）"):
+                            for f in r["facts"]:
+                                tag = "　`待确认未确认`" if f["status"] == "pending" else ""
+                                st.markdown(f"**[{f['no']}] {f['s']} —{f['rel_label']}→ {f['o']}**"
+                                            f"　机器把握 {f['conf']}　"
+                                            f"{ {'L1': '很稳', 'L2': '含糊', 'reject': '废'}.get(f['level'], f['level']) }{tag}")
+                                if f.get("doc_title"):
+                                    st.caption("来源：" + f["doc_title"])
+                                if f.get("quote"):
+                                    st.markdown(f"> {f['quote']}")
+                                    _fzh = zh_text(f["quote"])
+                                    if _fzh:
+                                        st.caption("中文：" + _fzh)
+                    sub = r.get("sub") or {}
+                    if sub.get("nodes"):
+                        st.caption("这次回答用到的图谱部分（点节点能看它连到谁）：")
+                        st_html(graph_view.render_html(sub, height=360), height=380, scrolling=False)
+
+    def _run_report(survey_row, label):
+        store.add_survey(survey_row)
+        run_id = pipeline.new_run_id()
+        rpt = report.assemble(store, survey_row, client, run_id,
+                             proposed=list(st.session_state.get("qa_proposed") or []))
+        report.save_report(rpt["markdown"], run_id)
+        flush_store()
+        hist.append({"kind": "report", "patch": label, "rpt": rpt})
 
     if not MODEL_OK:
-        st.warning("问答要调模型：先在左侧填你自己的 API Key，否则问不了。")
-    q = st.chat_input("问一句：霸王岭最要紧的威胁是什么？", disabled=not MODEL_OK)
-    if q:
-        with st.spinner("正在查图谱、组织回答……"):
-            hist.append({"q": q, "r": ask.answer(store, q, client)})
+        st.warning("要调模型：先在左侧填你自己的 API Key，否则问不了、也出不了报告。")
+
+    with st.expander("手上有现成方案，想让判据先说一句该不该做？（可选）"):
+        st.multiselect("拟实施措施（选了就跟着下一份报告一起判）",
+                       list(traps.MEASURE_PRECONDITION.keys()),
+                       default=list(st.session_state.get("qa_proposed") or []),
+                       key="qa_prop_w")
+
+    try:
+        inp = st.chat_input("问一句，或把监测数据 CSV 拖进来",
+                            accept_file=True, file_type=["csv"],
+                            disabled=not MODEL_OK)
+    except TypeError:
+        # 老版本 Streamlit 不支持拖文件，退化成纯文字输入
+        inp = st.chat_input("问一句（当前版本不支持拖文件，报告用一句话描述地块即可）",
+                            disabled=not MODEL_OK)
+    if inp:
+        text = (inp.text or "").strip()
+        files = list(getattr(inp, "files", None) or [])
+        handled = False
+        if files:
+            f = files[0]
+            with st.spinner("正在读表、出报告……"):
+                try:
+                    path = config.DATA_DIR / f.name
+                    path.write_bytes(f.getbuffer())
+                    surveys, errs = survey_mod.load_survey_csv(path)
+                    if errs:
+                        hist.append({"kind": "msg", "text": "**这张表有几处不合格，先改一下：**\n\n"
+                                                           + "\n".join("- " + e for e in errs[:10])})
+                    elif not surveys:
+                        hist.append({"kind": "msg", "text": "表里没读到任何斑块。"})
+                    elif len(surveys) == 1:
+                        s = surveys[0]
+                        _run_report(s, s["patch_id"])
+                    else:
+                        st.session_state["qa_pending"] = surveys
+                        ids = "、".join(s["patch_id"] for s in surveys)
+                        hist.append({"kind": "msg", "text": f"这张表里有 {len(surveys)} 块地：{ids}。\n\n"
+                                                           f"回一句编号（比如 {surveys[0]['patch_id']}），我就出那块地的报告。"})
+                except Exception as ex:
+                    hist.append({"kind": "msg", "text": f"出报告时出错：{type(ex).__name__}: {ex}"})
+            handled = True
+        if not handled and text:
+            pool = st.session_state.get("qa_pending") or []
+            picked = next((s for s in pool if s["patch_id"].upper() == text.upper()), None)
+            if picked:
+                st.session_state.pop("qa_pending", None)
+                with st.spinner(f"正在出 {picked['patch_id']} 的报告……"):
+                    try:
+                        _run_report(picked, picked["patch_id"])
+                    except Exception as ex:
+                        hist.append({"kind": "msg", "text": f"出报告时出错：{type(ex).__name__}: {ex}"})
+                handled = True
+        if not handled and text:
+            hint = ("郁闭度", "海拔", "坡度", "隔离度", "榕属", "群体数", "干扰指数", "公顷", "面积",
+                    "斑块", "降雨", "道路")
+            if sum(1 for w in hint if w in text) >= 3:
+                with st.spinner("正在读这段话里的数字……"):
+                    try:
+                        row, notes, method = survey_nl.parse_free_text(text)
+                        vals = {fd["name"]: str(row.get(fd["name"], "") or "") for fd in survey_mod.FIELDS}
+                        cleaned, errs = survey_nl.confirm_row(vals)
+                        if errs or not cleaned:
+                            # 没说全的那几项，先用内置样例里同斑块的数顶上，省得来回补
+                            base = next((d for d in DEMO_SURVEYS
+                                         if d.get("patch_id") == (row.get("patch_id") or "")), None)
+                            if not base and DEMO_SURVEYS:
+                                base = DEMO_SURVEYS[0]
+                            filled = []
+                            if base:
+                                merged = dict(vals)
+                                for fd in survey_mod.FIELDS:
+                                    if (not str(merged.get(fd["name"], "") or "").strip()
+                                            and str(base.get(fd["name"], "") or "").strip()):
+                                        merged[fd["name"]] = str(base[fd["name"]])
+                                        filled.append(f"{fd['label']}：{base[fd['name']]}（借 {base['patch_id']} 的）")
+                                cleaned, errs = survey_nl.confirm_row(merged)
+                            if (not errs) and cleaned:
+                                if filled:
+                                    hist.append({"kind": "msg",
+                                                 "text": "你没说的这几项，我先用内置样例的数顶上：\n\n- "
+                                                         + "\n- ".join(filled)})
+                                _run_report(cleaned, cleaned.get("patch_id") or "这块地")
+                            else:
+                                hist.append({"kind": "msg", "text": "**这段话还缺几项关键数字：**\n\n"
+                                                                   + "\n".join("- " + e for e in errs)
+                                                                   + "\n\n补齐后再发一次（一句话说完就行），"
+                                                                     "或者干脆把监测数据 CSV 拖进来。"})
+                    except Exception as ex:
+                        hist.append({"kind": "msg", "text": f"出报告时出错：{type(ex).__name__}: {ex}"})
+                handled = True
+        if not handled and text:
+            hist.append({"kind": "ask", "q": text,
+                         "r": ask.answer(store, text, client)})
         st.rerun()
 
-
-
-    st.divider()
-    st.subheader("另一个用法：给一块林子出处置报告")
-    st.caption("监测数据按阈值触发问题，去知识图谱取措施，过三道校验，再过认知陷阱判据，才出报告。")
-
-    with st.expander("不想做表格？直接用大白话说一块林子的情况", expanded=False):
-        st.caption("例子：霸王岭 BWL-09 这块地，面积110公顷，郁闭度45%，海拔950米，坡度18度，"
-                   "隔离度3.4公里，榕属每公顷2.6株，有4群长臂猿，离公路600米，"
-                   "干扰指数0.8，年降雨2400毫米。缺哪项它会告诉你，补上就行。")
-        nl_text = st.text_area("把监测情况写成一段话", height=110, key="nl_text")
-        if st.button("识别这段话里的数字（调一次模型）", disabled=not MODEL_OK):
-            if nl_text.strip():
-                row, notes, method = survey_nl.parse_free_text(nl_text)
-                st.session_state["nl_row"] = row
-                st.session_state["nl_notes"] = notes
-                st.session_state["nl_method"] = method
-            else:
-                st.warning("先写一段话再点。")
-        if st.session_state.get("nl_row"):
-            st.caption("解析方式：" + st.session_state.get("nl_method", ""))
-            for n in st.session_state.get("nl_notes", []):
-                st.warning(n)
-            st.markdown("**核对数字，听错了就改，改完再出报告。**")
-            row = st.session_state["nl_row"]
-            with st.form("nl_confirm"):
-                vals: dict = {}
-                cols = st.columns(3)
-                for i, f in enumerate(survey_mod.FIELDS):
-                    label = f["label"] + ("（必填）" if f["required"] else "（可空）")
-                    vals[f["name"]] = cols[i % 3].text_input(
-                        label, value=row.get(f["name"], ""), key="nl_" + f["name"])
-                submitted_nl = st.form_submit_button("数字没问题，生成决策报告", type="primary")
-            if submitted_nl:
-                cleaned, errs = survey_nl.confirm_row(vals)
-                if errs:
-                    st.error("还有字段不合格：")
-                    for e in errs:
-                        st.markdown(f"- {e}")
-                else:
-                    store.add_survey(cleaned)
-                    run_id = pipeline.new_run_id()
-                    rpt = report.assemble(store, cleaned, client, run_id, proposed=[])
-                    st.session_state["rpt"] = rpt
-                    st.session_state["rpt_path"] = report.save_report(rpt["markdown"], run_id)
-                    flush_store()
-
-    st.subheader("一、监测数据")
-    up = st.file_uploader("CSV（字段模板见 data/sample_survey.csv）", type=["csv"])
-    csv_path = None
-    use_demo = False
-    if up is not None:
-        csv_path = config.DATA_DIR / up.name
-        csv_path.write_bytes(up.getbuffer())
-    else:
-        use_demo = st.checkbox("使用内置样例数据", value=True)
-        demo = config.DATA_DIR / "sample_survey.csv"
-        if use_demo and demo.exists():
-            csv_path = demo
-
-    proposed: list[str] = []
-    surveys, errors = [], []
-    if csv_path:
-        surveys, errors = survey_mod.load_survey_csv(csv_path)
-    elif use_demo:
-        # 云端解包目录里没有数据文件时，直接用代码里内嵌的三个斑块
-        surveys = DEMO_SURVEYS
-        st.caption("当前用的是代码内置的三个斑块（BWL-01 确实退化 / BWL-02 本来达标 / BWL-03 海拔错配）")
-    if csv_path or use_demo:
-        if errors:
-            st.error("字段校验未通过：")
-            for e in errors[:20]:
-                st.markdown(f"- {e}")
-        if surveys:
-            patch = st.selectbox("选择斑块", [s["patch_id"] for s in surveys])
-            chosen = next(s for s in surveys if s["patch_id"] == patch)
-            st.markdown(f"- 郁闭度 {chosen['canopy_cover_pct']}%　海拔 {chosen['elevation_m']} m　"
-                        f"隔离度 {chosen['patch_isolation_km']} km")
-            st.markdown(f"- 榕属密度 {chosen['fig_density_per_ha']} 株每公顷　"
-                        f"群体数 {chosen['group_count']}　人为干扰指数 {chosen['human_disturbance_index']}")
-            st.markdown("**专家方案复核（可不填）**：把现成方案放进来，让判据说一句该不该做。")
-            proposed = st.multiselect("拟实施措施", list(traps.MEASURE_PRECONDITION.keys()), default=[])
-
-            if st.button("生成决策报告", type="primary", disabled=not MODEL_OK):
-                store.add_survey(chosen)
-                run_id = pipeline.new_run_id()
-                rpt = report.assemble(store, chosen, client, run_id, proposed=proposed)
-                st.session_state["rpt"] = rpt
-                st.session_state["rpt_path"] = report.save_report(rpt["markdown"], run_id)
-                flush_store()
-
-    rpt = st.session_state.get("rpt")
-    if rpt:
-        st.divider()
-        st.subheader("二、三道校验结果")
-        for m in rpt["formal"]:
-            st.success(f"正式措施：{m['measure']}　针对「{'、'.join(m['problem_labels'])}」")
-        for m in rpt["reference"]:
-            st.warning(f"参考意见：{m['measure']}　未通过：" + "；".join(m.get("fail_reasons", [])))
-
-        st.divider()
-        st.subheader("三、认知陷阱筛查")
-        if rpt.get("traps"):
-            for a in rpt["traps"]:
-                st.error(f"【{a['code']}｜{a['severity']}】{a['title']}\n\n"
-                         f"数据依据：{a['evidence']}\n\n处理建议：{a['action']}")
-        else:
-            st.info("未命中任何认知陷阱：本斑块确实存在退化，措施与问题对应。")
-
-        st.divider()
-        st.subheader("四、这份报告用到的图谱路径")
-        used = [m["measure"] for m in rpt["formal"] + rpt["reference"]]
-        sub = graph_view.build_payload(store, seeds=used) if used else {"nodes": [], "stats": {}}
-        if sub["nodes"]:
-            st.caption("只画这份报告真正走过的部分：问题 → 措施 → 它针对的对象。"
-                       "每条线都能点开看到依据哪句原文。")
-            st_html(graph_view.render_html(sub, height=430), height=450, scrolling=False)
-        else:
-            st.info("这份报告没有用到图谱边（可能全部来自专家种子措施）。")
-
-        st.divider()
-        st.subheader("五、报告正文")
-        st.markdown(rpt["markdown"])
-        path = st.session_state.get("rpt_path")
-        if path:
-            st.download_button("下载 Markdown 报告",
-                               data=pathlib.Path(path).read_text(encoding="utf-8"),
-                               file_name=pathlib.Path(path).name,
-                               mime="text/markdown")
 
 # ================================================================== 第四页
 else:

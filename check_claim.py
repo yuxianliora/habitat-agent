@@ -110,10 +110,11 @@ def _place(store, claim: dict) -> dict:
     """这条结论能不能用在霸王岭。四档，别把「没提地点」当成「别的地方」。"""
     lit = store.get_literature(claim.get("doc_id") or "") or {}
     blob = f"{claim.get('s_name')} {claim.get('o_name')} {claim.get('quote')} {lit.get('title')}"
-    gibbon = any(w in blob for w in GIBBON_WORDS)
+    low = blob.lower()
+    gibbon = any(w.lower() in low for w in GIBBON_WORDS)
     local = any(w in blob for w in LOCAL_WORDS)
     other = [w for w in OTHER_WORDS if w in blob]
-    proc = any(w in blob.lower() for w in PROCESS)
+    proc = any(w in low for w in PROCESS)
 
     if not gibbon:
         return {"level": 3, "ok": False, "kind": "other_obj",

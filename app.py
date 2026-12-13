@@ -521,7 +521,8 @@ def level_help() -> None:
 st.sidebar.title("生境修复智能体")
 st.sidebar.checkbox("英文自动翻成中文（整站生效；翻过的记住，一页最多一次调用）",
                     value=True, key="zh_auto")
-page = st.sidebar.radio("功能", ["文献管理", "图谱审核", "知识图谱", "问图谱", "决策报告", "一键体检"])
+page = st.sidebar.radio("功能", ["文献管理", "图谱审核", "知识图谱", "问图谱", "决策报告", "一键体检"],
+                        key="page")
 st.sidebar.caption(f"存储后端：{store.backend}　抽取模式：{client.mode}")
 st.sidebar.caption(ontology.describe())
 st.sidebar.caption(config.describe())

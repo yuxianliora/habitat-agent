@@ -15,6 +15,15 @@ import ontology
 import verify
 
 LOCAL_WORDS = ("霸王岭", "东崩岭", "斧头岭", "雅加大岭", "海南热带雨林国家公园", "白沙", "昌江")
+# 明确说了"别的地方"，这才是真的外推
+OTHER_WORDS = ("云南", "广西", "贵州", "四川", "西藏", "广东", "福建", "台湾",
+               "泰国", "老挝", "越南", "缅甸", "柬埔寨", "印度", "孟加拉",
+               "马来西亚", "印度尼西亚", "苏门答腊", "婆罗洲",
+               "五指山", "尖峰岭", "吊罗山", "黎母山", "鹦哥岭", "三亚", "陵水",
+               "乐东", "琼中", "保亭", "万宁", "儋州", "文昌", "澄迈", "定安")
+# 效果类动词：没提地点又说"提高了/降低了"，搬不搬得动要人判断
+PROCESS = ("恢复", "提高", "增加", "降低", "减少", "改善", "促进", "效果", "显著",
+           "curb", "increase", "decrease", "improve", "reduce", "restore", "recover", "effect")
 GIBBON_WORDS = ("海南长臂猿", "长臂猿", "Nomascus", "hainanus", "gibbon")
 
 # 原文里表示"只是提议/不确定"的词
@@ -98,15 +107,29 @@ def _names(store, claim: dict) -> list[dict]:
 
 
 def _place(store, claim: dict) -> dict:
+    """这条结论能不能用在霸王岭。四档，别把「没提地点」当成「别的地方」。"""
     lit = store.get_literature(claim.get("doc_id") or "") or {}
     blob = f"{claim.get('s_name')} {claim.get('o_name')} {claim.get('quote')} {lit.get('title')}"
     gibbon = any(w in blob for w in GIBBON_WORDS)
     local = any(w in blob for w in LOCAL_WORDS)
-    if gibbon and local:
-        return {"level": 0, "ok": True, "note": "海南长臂猿，霸王岭/同林型"}
-    if gibbon:
-        return {"level": 2, "ok": False, "note": "海南长臂猿，但地点不是霸王岭（外推）"}
-    return {"level": 3, "ok": False, "note": "对象不是海南长臂猿，或地点不清"}
+    other = [w for w in OTHER_WORDS if w in blob]
+    proc = any(w in blob.lower() for w in PROCESS)
+
+    if not gibbon:
+        return {"level": 3, "ok": False, "kind": "other_obj",
+                "note": "对象不是海南长臂猿，这条未必能用到长臂猿身上"}
+    if local:
+        tail = f"（文中也提到{'、'.join(other[:2])}）" if other else ""
+        return {"level": 0, "ok": True, "kind": "local",
+                "note": f"海南长臂猿，霸王岭/同林型{tail}"}
+    if other:
+        return {"level": 2, "ok": False, "kind": "elsewhere",
+                "note": f"说的是{'、'.join(other[:2])}，搬到霸王岭算外推"}
+    if proc:
+        return {"level": 1, "ok": False, "kind": "noplace_effect",
+                "note": "没提地点，而且是效果类说法，能不能搬到霸王岭要你判断"}
+    return {"level": 1, "ok": True, "kind": "noplace_general",
+            "note": "没提地点，属于物种通性描述，霸王岭也适用"}
 
 
 def _conflicts(store, claim: dict) -> list[dict]:
@@ -156,7 +179,8 @@ def check_claim(store, claim: dict, llm=None, cache: dict | None = None) -> dict
     if nli == "contradict":
         verdict = "打回"
         reasons.append("模型判断：原文与断言相反")
-    if place["level"] >= 2:
+    if place["level"] == 2 or (place["level"] == 1 and not place["ok"]):
+        # 真的说了别处 → 外推；没提地点但属于效果类说法 → 也降一档
         verdict = "参考" if verdict == "可入库" else verdict
         reasons.append(place["note"])
     if strength["flag"]:

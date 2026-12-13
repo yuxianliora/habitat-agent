@@ -58,7 +58,11 @@ def hard_audit(store) -> dict:
 
     rows = []
     for d in docs:
-        rows.extend(store.list_claims(doc_id=d))
+        for _c in store.list_claims(doc_id=d):
+            # 已经作废的不再计入体检：否则点完「作废」数字一动不动，看着像什么都没改
+            if (_c.get("review_status") or "") == "rejected":
+                continue
+            rows.append(_c)
 
     n = len(rows)
     out = {"n_claim": n, "n_quote_ok": 0, "n_quote_missing": 0, "n_quote_empty": 0,
@@ -151,6 +155,16 @@ def cross_stats(store, doc_ids: list[str], llm_cross, k: int = 12) -> dict:
     doc_ids = _usable_docs(store, doc_ids)
     chunks = sample_chunks(store, doc_ids, k)
     ids = {c["chunk_id"] for c in chunks}
+    _seq_of = {c["chunk_id"]: c.get("seq") for c in chunks}
+    _dl: dict = {}
+
+    def _lab(d):
+        if d not in _dl:
+            lit = store.get_literature(d) or {}
+            t = lit.get("title_zh") or lit.get("title") or d
+            _dl[d] = "《" + str(t)[:24] + "》"
+        return _dl[d]
+
     main: set = set()
     main_txt: dict = {}
     for d in doc_ids:
@@ -158,8 +172,10 @@ def cross_stats(store, doc_ids: list[str], llm_cross, k: int = 12) -> dict:
             if c.get("chunk_id") in ids:
                 k = _key(c["s_name"], c["rel"], c["o_name"])
                 main.add(k)
-                main_txt.setdefault(k, "%s —%s→ %s" % (
-                    c["s_name"], ontology.REL_LABEL.get(c["rel"], c["rel"]), c["o_name"]))
+                main_txt.setdefault(k, {"line": "%s —%s→ %s" % (
+                    c["s_name"], ontology.REL_LABEL.get(c["rel"], c["rel"]), c["o_name"]),
+                    "doc_id": c.get("doc_id"), "doc": _lab(c.get("doc_id")),
+                    "chunk_id": c.get("chunk_id"), "seq": _seq_of.get(c.get("chunk_id"))})
     second: set = set()
     second_txt: dict = {}
     errs: list[str] = []
@@ -169,8 +185,10 @@ def cross_stats(store, doc_ids: list[str], llm_cross, k: int = 12) -> dict:
                 if t.get("s_name") and t.get("o_name") and t.get("rel"):
                     k = _key(t["s_name"], t["rel"], t["o_name"])
                     second.add(k)
-                    second_txt.setdefault(k, "%s —%s→ %s" % (
-                        t["s_name"], ontology.REL_LABEL.get(t["rel"], t["rel"]), t["o_name"]))
+                    second_txt.setdefault(k, {"line": "%s —%s→ %s" % (
+                        t["s_name"], ontology.REL_LABEL.get(t["rel"], t["rel"]), t["o_name"]),
+                        "doc_id": ch.get("doc_id"), "doc": _lab(ch.get("doc_id")),
+                        "chunk_id": ch.get("chunk_id"), "seq": ch.get("seq")})
         except Exception as exc:  # noqa: BLE001
             errs.append(f"{type(exc).__name__}: {exc}")
             break
@@ -179,8 +197,8 @@ def cross_stats(store, doc_ids: list[str], llm_cross, k: int = 12) -> dict:
     r = both / len(second) if second else 0.0
     f1 = (2 * p * r / (p + r)) if (p + r) else 0.0
     # 方便页面直接列出"该删哪些、该补哪些"，而不是只给一个百分比
-    only_main = [main_txt.get(k, "") for k in (main - second)][:30]
-    only_second = [second_txt.get(k, "") for k in (second - main)][:30]
+    only_main = [main_txt[k] for k in (main - second) if k in main_txt][:30]
+    only_second = [second_txt[k] for k in (second - main) if k in second_txt][:30]
     return {"n_chunks": len(chunks), "seqs": [c.get("seq") for c in chunks],
             "main_n": len(main), "second_n": len(second), "both": both,
             "precision": p, "recall": r, "f1": f1,

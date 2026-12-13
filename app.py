@@ -27,6 +27,7 @@ import expert
 import graph
 import graph_snapshot
 import graph_view
+import check_claim
 import llm as llm_mod
 import lit_view
 import ontology
@@ -1480,6 +1481,13 @@ elif page == "图谱审核":
                        f"本次入库 {r['committed']} 条，当前关系边 {r['edges']} 条")
             st.rerun()
 
+    _cross_llm = llm_mod.get_cross_llm() if CROSS_OK else None
+    if "nli_cache" not in st.session_state:
+        st.session_state["nli_cache"] = {}
+    _nli_cache = st.session_state["nli_cache"]
+    if _cross_llm is None:
+        st.warning("第二个模型没配：现在只能验“原句在不在原文”，验不了“意思有没有被改”。"
+                   "要去左侧「② 第二个模型」填一个和主模型不同的 key。")
     claims = store.list_claims(status="pending") + store.list_claims(status="conflict")
     STATUS_TEXT = {"pending": "待确认", "conflict": "说法打架",
                    "expert_approved": "已确认", "expert_rejected": "已作废"}
@@ -1497,6 +1505,40 @@ elif page == "图谱审核":
             _qzh = zh_text(c.get("quote"))
             if _qzh:
                 st.info("中文：" + _qzh)
+
+            # ---------------- 检验一：这条断言靠不靠得住 ----------------
+            _ck = check_claim.check_claim(store, c, llm=_cross_llm, cache=_nli_cache)
+            _v = _ck["verdict"]
+            _vicon = {"可入库": "🟢", "参考": "🟡", "打回": "🔴", "待人工": "⚪"}.get(_v, "⚪")
+            st.markdown(f"**检验结果：{_vicon} {_v}**"
+                        + (f"　理由：{'；'.join(_ck['reasons'])}" if _ck["reasons"] else ""))
+            if _cross_llm is not None and _ck["nli_note"]:
+                st.caption(f"第二个模型读过这句：{_ck['nli_note']}")
+
+            _ca, _cb = st.columns([3, 2])
+            with _ca:
+                if _ck["span"]["ok"] is True:
+                    st.markdown(f"✅ 原句逐字一致｜{_ck['span']['where']}｜"
+                                f"字符 {_ck['span']['start']}–{_ck['span']['end']}")
+                elif _ck["span"]["ok"] is False:
+                    st.markdown(f"🔴 {_ck['span']['note']}")
+                else:
+                    st.markdown(f"⚪ {_ck['span']['note']}")
+                st.caption(f"说法强度：{_ck['strength']['note']}")
+                if _ck["strength"]["flag"]:
+                    st.markdown(f"🟡 {_ck['strength']['flag']}")
+                st.caption(f"能不能用在这块地：{_ck['place']['note']}")
+                if _ck["names"]:
+                    st.caption("本库里写法相近（可能同一个东西）："
+                               + "、".join(f"{x['name']}（相似 {x['score']}）" for x in _ck["names"][:3]))
+                if _ck["conflicts"]:
+                    st.caption("库里还有相反说法："
+                               + "、".join(str(x["o"]) for x in _ck["conflicts"]))
+            with _cb:
+                if _ck["span"]["text"]:
+                    with st.expander("看原文（这句已涂黄）"):
+                        st_html(check_claim.quote_html(_ck["span"]), height=280, scrolling=True)
+
             if c.get("reject_reason"):
                 st.warning(c["reject_reason"])
             c1, c2 = st.columns(2)
@@ -1845,6 +1887,40 @@ elif page == "决策报告":
 # ================================================================== 第四页
 else:
     st.header("一键体检")
+
+    st.subheader("整张图自检（本地跑，秒出，不花钱）")
+    _g = check_claim.check_graph(store)
+    _m1, _m2, _m3, _m4, _m5 = st.columns(5)
+    _m1.metric("关系边", _g["edges"])
+    _m2.metric("边全过", _g["passed"])
+    _m3.metric("只有 1 篇撑着", len(_g["thin"]))
+    _m4.metric("说法相反", len(_g["cross"]))
+    _m5.metric("确认了没用上", len(_g["lonely"]))
+    if _g["thin"]:
+        with st.expander(f"只有 1 篇文献撑着的建议（{len(_g['thin'])} 条）"):
+            for _e in _g["thin"]:
+                st.markdown(f"- {_e['s_name']} —{ontology.REL_LABEL.get(_e['rel'], _e['rel'])}→ "
+                            f"{_e['o_name']}　置信度 {round(float(_e.get('confidence') or 0), 2)}")
+    if _g["cross"]:
+        with st.expander(f"同一个说法有不同结论（{len(_g['cross'])} 组）"):
+            for _x in _g["cross"]:
+                st.markdown(f"- {_x['subject']} —{ontology.REL_LABEL.get(_x['rel'], _x['rel'])}→ "
+                            f"库里同时写着：{'、'.join(_x['objects'])}")
+    if _g["lonely"]:
+        with st.expander(f"确认过但没挂到任何建议上（{len(_g['lonely'])} 条）"):
+            for _c2 in _g["lonely"]:
+                st.markdown(f"- {_c2['s_name']} —{ontology.REL_LABEL.get(_c2['rel'], _c2['rel'])}→ {_c2['o_name']}")
+    if _g["empty_claim"]:
+        with st.expander(f"写成了建议但下面一条证据都没有（{len(_g['empty_claim'])} 条）"):
+            for _e in _g["empty_claim"]:
+                st.markdown(f"- {_e['s_name']} —{ontology.REL_LABEL.get(_e['rel'], _e['rel'])}→ {_e['o_name']}")
+    if _g["overclaim"]:
+        with st.expander(f"证据都偏弱、置信度却标得高（{len(_g['overclaim'])} 条）"):
+            for _e in _g["overclaim"]:
+                st.markdown(f"- {_e['s_name']} —{ontology.REL_LABEL.get(_e['rel'], _e['rel'])}→ "
+                            f"{_e['o_name']}　置信度 {round(float(_e.get('confidence') or 0), 2)}")
+    st.divider()
+
     st.markdown(
         "**这一页只干一件事**：点一次按钮，机器自己把「证据靠不靠得住」查完，"
         "最后告诉你三句话——**能不能用、哪里不行、怎么改**。\n\n"

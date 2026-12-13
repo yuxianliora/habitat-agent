@@ -452,10 +452,11 @@ def zh_text(text: str) -> str:
     cache = st.session_state.setdefault("zh_done", {})
     if t in cache:
         return cache[t]
-    if t in st.session_state.setdefault("zh_fail", set()):
+    tries = st.session_state.setdefault("zh_try", {})
+    if tries.get(t, 0) >= 2:          # 连着两次没翻出来才放弃，不再一次失败就永久跳过
         return ""
     todo = st.session_state.setdefault("zh_todo", [])
-    if t not in todo and len(todo) < 60:
+    if t not in todo and len(todo) < 120:
         todo.append(t)
     return ""
 
@@ -469,13 +470,14 @@ def zh_flush() -> None:
     if not todo or not st.session_state.get("zh_auto", True):
         st.session_state["zh_todo"] = []
         return
-    batch = todo[:60]
-    st.session_state["zh_todo"] = []
+    batch = todo[:25]
+    st.session_state["zh_todo"] = todo[25:]
+    tries = st.session_state.setdefault("zh_try", {})
     with st.spinner(f"正在把这一页的 {len(batch)} 句英文翻成中文（一次调用，翻过就记住）……"):
         got, err = search.translate_lines_dbg(batch)
     if err:
         for t in batch:
-            st.session_state.setdefault("zh_fail", set()).add(t)
+            tries[t] = tries.get(t, 0) + 1
         st.caption("这几句这次没翻成：" + err)
         return
     cache = st.session_state.setdefault("zh_done", {})
@@ -483,7 +485,7 @@ def zh_flush() -> None:
         if got.get(i):
             cache[t] = got[i]
         else:
-            st.session_state.setdefault("zh_fail", set()).add(t)
+            tries[t] = tries.get(t, 0) + 1
     st.session_state["zh_done"] = cache
     st.rerun()
 
@@ -1500,7 +1502,11 @@ elif page == "图谱审核":
         _lvw = _LV.get(c.get("evidence_level"), c.get("evidence_level") or "")
         with st.expander(f"{title}　机器把握 {c['confidence']}　{_lvw}　{_st}"):
             lit = store.get_literature(c.get("doc_id", "")) or {}
-            st.markdown(f"**来源**：{lit.get('title') or '未知'}　第 {c.get('page')} 页")
+            _ttl = lit.get("title") or "未知"
+            st.markdown(f"**来源**：{_ttl}　第 {c.get('page')} 页")
+            _tzh = zh_text(_ttl)
+            if _tzh:
+                st.caption("文献名中文：" + _tzh)
             st.markdown(f"**原文**：「{c.get('quote')}」")
             _qzh = zh_text(c.get("quote"))
             if _qzh:

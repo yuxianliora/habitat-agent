@@ -152,17 +152,25 @@ def cross_stats(store, doc_ids: list[str], llm_cross, k: int = 12) -> dict:
     chunks = sample_chunks(store, doc_ids, k)
     ids = {c["chunk_id"] for c in chunks}
     main: set = set()
+    main_txt: dict = {}
     for d in doc_ids:
         for c in store.list_claims(doc_id=d):
             if c.get("chunk_id") in ids:
-                main.add(_key(c["s_name"], c["rel"], c["o_name"]))
+                k = _key(c["s_name"], c["rel"], c["o_name"])
+                main.add(k)
+                main_txt.setdefault(k, "%s —%s→ %s" % (
+                    c["s_name"], ontology.REL_LABEL.get(c["rel"], c["rel"]), c["o_name"]))
     second: set = set()
+    second_txt: dict = {}
     errs: list[str] = []
     for ch in chunks:
         try:
             for t in llm_cross.extract_triples(ch.get("text") or ""):
                 if t.get("s_name") and t.get("o_name") and t.get("rel"):
-                    second.add(_key(t["s_name"], t["rel"], t["o_name"]))
+                    k = _key(t["s_name"], t["rel"], t["o_name"])
+                    second.add(k)
+                    second_txt.setdefault(k, "%s —%s→ %s" % (
+                        t["s_name"], ontology.REL_LABEL.get(t["rel"], t["rel"]), t["o_name"]))
         except Exception as exc:  # noqa: BLE001
             errs.append(f"{type(exc).__name__}: {exc}")
             break
@@ -170,9 +178,13 @@ def cross_stats(store, doc_ids: list[str], llm_cross, k: int = 12) -> dict:
     p = both / len(main) if main else 0.0
     r = both / len(second) if second else 0.0
     f1 = (2 * p * r / (p + r)) if (p + r) else 0.0
+    # 方便页面直接列出"该删哪些、该补哪些"，而不是只给一个百分比
+    only_main = [main_txt.get(k, "") for k in (main - second)][:30]
+    only_second = [second_txt.get(k, "") for k in (second - main)][:30]
     return {"n_chunks": len(chunks), "seqs": [c.get("seq") for c in chunks],
             "main_n": len(main), "second_n": len(second), "both": both,
             "precision": p, "recall": r, "f1": f1,
+            "only_main": only_main, "only_second": only_second,
             "p_ci": wilson(both, len(main)), "r_ci": wilson(both, len(second)),
             "errs": errs}
 

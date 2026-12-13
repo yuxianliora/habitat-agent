@@ -60,7 +60,7 @@ def hard_audit(store) -> dict:
     for d in docs:
         for _c in store.list_claims(doc_id=d):
             # 已经作废的不再计入体检：否则点完「作废」数字一动不动，看着像什么都没改
-            if (_c.get("review_status") or "") == "rejected":
+            if (_c.get("review_status") or "") in ("rejected", "expert_rejected"):
                 continue
             rows.append(_c)
 
@@ -174,6 +174,7 @@ def cross_stats(store, doc_ids: list[str], llm_cross, k: int = 12) -> dict:
                 main.add(k)
                 main_txt.setdefault(k, {"line": "%s —%s→ %s" % (
                     c["s_name"], ontology.REL_LABEL.get(c["rel"], c["rel"]), c["o_name"]),
+                    "claim_id": c.get("claim_id"),
                     "doc_id": c.get("doc_id"), "doc": _lab(c.get("doc_id")),
                     "chunk_id": c.get("chunk_id"), "seq": _seq_of.get(c.get("chunk_id"))})
     second: set = set()

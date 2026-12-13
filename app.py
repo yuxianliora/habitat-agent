@@ -2194,25 +2194,25 @@ else:
         _prob_items = []
         for _x in _h["bad_quote"]:
             _c0 = store.get_claim(_x["claim_id"]) or {}
-            if (_c0.get("review_status") or "") != "rejected":
+            if (_c0.get("review_status") or "") in ("rejected", "expert_rejected"):
                 _prob_items.append(_brief(_c0, _x["why"], "quote", _x.get("quote", "")))
         for _jj in (_j["judged"] if _j else []):
             if _jj["verdict"] != "不支持":
                 continue
             _c0 = store.get_claim(_jj["claim_id"]) or {}
-            if (_c0.get("review_status") or "") != "rejected":
+            if (_c0.get("review_status") or "") in ("rejected", "expert_rejected"):
                 _prob_items.append(_brief(_c0, "裁判说原文不支持", "judge"))
         for _x in _h["bad_num"]:
             _c0 = store.get_claim(_x["claim_id"]) or {}
-            if (_c0.get("review_status") or "") != "rejected":
+            if (_c0.get("review_status") or "") in ("rejected", "expert_rejected"):
                 _prob_items.append(_brief(_c0, _x["why"], "num", _x.get("quote", "")))
         for _x in _h["bad_type"]:
             _c0 = store.get_claim(_x["claim_id"]) or {}
-            if (_c0.get("review_status") or "") != "rejected":
+            if (_c0.get("review_status") or "") in ("rejected", "expert_rejected"):
                 _prob_items.append(_brief(_c0, _x["why"], "type"))
         for _x in _h["bad_level"]:
             _c0 = store.get_claim(_x["claim_id"]) or {}
-            if (_c0.get("review_status") or "") != "rejected":
+            if (_c0.get("review_status") or "") in ("rejected", "expert_rejected"):
                 _prob_items.append(_brief(_c0, _x["why"], "level"))
 
         _seen = {}
@@ -2272,7 +2272,7 @@ else:
                             else:
                                 if st.button("作废这条", key=f"one_{_k}_{x['cid']}",
                                              use_container_width=True):
-                                    store.set_claim_status(x["cid"], "rejected", "体检逐条：" + _why_of[_k])
+                                    store.set_claim_status(x["cid"], "expert_rejected", "体检逐条：" + _why_of[_k])
                                     _ne = pipeline.rebuild_edges(store)
                                     flush_store()
                                     _r["hard"] = audit.hard_audit(store)
@@ -2300,23 +2300,49 @@ else:
         # ---- 换模型重读的两项：差在具体哪几条，也给出来
         if _c and (_c.get("only_main") or _c.get("only_second")):
             st.markdown("## 换模型重读：两边对不上的具体条目")
-            st.caption("这两栏是「换模型重读也读到（精确）」和「该读的没漏（召回）」扣分的来源，"
-                       "也是唯一需要你自己判断的两项——点「看这段原文」就能核对。")
+            st.info("**为什么这里没有「一键整改」**：这些条目不是机器能判对错的，是两个模型读法不同。"
+                    "谁对要看原文——你点「看这段原文」扫一眼，站不住的当场作废。\n\n"
+                    "**作废 ≠ 删除**：文献、原文一个字都不删；只是把这条标成「不成立」，"
+                    "它从此不进图谱、不进统计、不进报告。反悔也简单——到「图谱审核」点一下「确认」就回来了。")
             for _tt, _kk, _tip in [
-                ("只有主模型读到，另一个模型没读到", "only_main", "多半是抽多了。核对原文后，不成立的到「图谱审核」作废。"),
-                ("另一个模型读到，你库里还没有", "only_second", "这是漏的。核对原文后，到「图谱审核」手工补上，或重抽这一篇。")]:
+                ("只有主模型读到，另一个模型没读到", "only_main", "多半是抽多了：核对原文，站不住就作废。"),
+                ("另一个模型读到，你库里还没有", "only_second", "这是漏的：核对原文后，到「图谱审核」手工补上，或重抽这一篇。")]:
                 _sub2 = _c.get(_kk) or []
                 if not _sub2:
                     continue
                 st.markdown(f"**{_tt}：{len(_sub2)} 条**　{_tip}")
-                for x in _sub2[:8]:
-                    _wd = (x.get("doc") or "") + (f" · 第 {x['seq']} 段" if x.get("seq") else "")
-                    st.markdown(f"- **{x['line']}**　｜　{_wd}")
-                    if x.get("chunk_id"):
-                        with st.popover("看这段原文"):
-                            _pp = cite.passage(store, x["chunk_id"], None, None, "")
-                            st.caption("这是这段原文的开头，对照着看它到底说没说：")
-                            st.markdown(f"……{_pp['before'][:900]}……")
+                for _n2, x in enumerate(_sub2[:8], 1):
+                    with st.container(border=True):
+                        _wd = (x.get("doc") or "找不到出处") + (f"　·　第 {x['seq']} 段" if x.get("seq") else "")
+                        st.markdown(f"**{_n2}. {x['line']}**")
+                        st.caption(f"出自：{_wd}")
+                        _q1, _q2 = st.columns([0.3, 0.7])
+                        with _q1:
+                            if _kk == "only_main" and x.get("claim_id"):
+                                if st.button("作废这条", key=f"cm_{x['claim_id']}", use_container_width=True):
+                                    store.set_claim_status(x["claim_id"], "expert_rejected", "体检：换模型重读时另一边没读到")
+                                    _ne = pipeline.rebuild_edges(store)
+                                    flush_store()
+                                    _c["only_main"] = [y for y in _c["only_main"] if y.get("claim_id") != x["claim_id"]]
+                                    _c["main_n"] = max(0, _c.get("main_n", 1) - 1)
+                                    _c["precision"] = _c["both"] / _c["main_n"] if _c["main_n"] else 0.0
+                                    _r["cross"] = _c
+                                    _r["hard"] = audit.hard_audit(store)
+                                    st.session_state["health"] = _r
+                                    st.session_state["health_msg"] = (
+                                        f"作废了这条：{x['line']}（不是删除，文献和原文都在）。"
+                                        f"图谱已重建，现在 {_ne} 条边；想反悔去「图谱审核」点「确认」就能恢复。")
+                                    st.rerun()
+                            elif _kk == "only_second":
+                                st.markdown("[去「图谱审核」补这条](?p=%E5%9B%BE%E8%B0%B1%E5%AE%A1%E6%A0%B8)")
+                        with _q2:
+                            if x.get("chunk_id"):
+                                with st.popover("看这段原文"):
+                                    _pp = cite.passage(store, x["chunk_id"], None, None, "")
+                                    st.caption("这是这段原文的开头，对照着看它到底说没说：")
+                                    st.markdown(f"……{_pp['before'][:900]}……")
+                if len(_sub2) > 8:
+                    st.caption(f"还有 {len(_sub2) - 8} 条没列出，分别是第 9 条往后，可到「图谱审核」按文献翻。")
 
         # ---- 一键整改：只做机器能确定的事
         _ids_q = [x["claim_id"] for x in _h["bad_quote"] if x["why"] == "引用在原文里搜不到"]
@@ -2336,11 +2362,11 @@ else:
             st.caption("注意：作废会让图谱少几条边，这是正常的——宁可少，不要假。")
             if st.button(f"就改这 {_n_auto} 处", key="health_fix", type="primary"):
                 for cid in _ids_q:
-                    store.set_claim_status(cid, "rejected", "体检：引用在原文中搜不到")
+                    store.set_claim_status(cid, "expert_rejected", "体检：引用在原文中搜不到")
                 for cid in _ids_l:
                     store.update_claim(cid, evidence_level="L2")
                 for cid in set(_ids_j):
-                    store.set_claim_status(cid, "rejected", "体检：裁判判原文不支持")
+                    store.set_claim_status(cid, "expert_rejected", "体检：裁判判原文不支持")
                 _ne = pipeline.rebuild_edges(store)
                 flush_store()
                 _done = len(set(_ids_j))

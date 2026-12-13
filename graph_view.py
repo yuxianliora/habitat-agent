@@ -552,15 +552,17 @@ _HTML = """<!DOCTYPE html>
   .edge.dashed { stroke-dasharray:6 5; }
   .edge.pending { stroke:#ccd6e0; stroke-dasharray:3 4; }
   .edge.hot { stroke:#E8833A; stroke-width:2.6; opacity:1; }
+  .edge.off { display:none; }
   .elabel { font-size:11.5px; fill:#7c8894; opacity:0; pointer-events:none; }
   .elabel.show { opacity:.92; }
+  .elabel.off { display:none; }
   .node circle { stroke:#fff; stroke-width:2; cursor:pointer; }
   .node text { font-size:12px; fill:#33414f; text-anchor:middle; pointer-events:none;
                paint-order:stroke; stroke:#fff; stroke-width:3.5px; }
   .node.small text { font-size:10.5px; }
   .node.hidelbl text { opacity:0; }
   .node.hidelbl:hover text { opacity:1; }
-  .node.dim { opacity:.38; }
+  .node.dim { display:none; }
   .node.hot circle { stroke:#26313d; stroke-width:2.5; }
   .node.hit circle { animation:pulse 1.2s ease-out 3; }
   @keyframes pulse { 0%{stroke-width:2} 50%{stroke-width:6;stroke:#E8833A} 100%{stroke-width:2} }
@@ -603,6 +605,9 @@ _HTML = """<!DOCTYPE html>
                    white-space:pre-wrap; }
   #panel .evtext mark { background:#FFE066; padding:0 1px; }
   #panel .close { float:right; cursor:pointer; color:#8a97a5; }
+  #panel .allbtn { display:inline-block; margin:2px 0 8px; padding:3px 10px; border:1px solid #d7dfe7;
+                   border-radius:14px; font-size:12px; color:#4a5a6a; background:#f7fafc; cursor:pointer; }
+  #panel .allbtn:hover { background:#eef4f9; }
   #empty { position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
            color:#8a97a5; font-size:14px; text-align:center; }
 </style></head>
@@ -761,7 +766,7 @@ function redraw(ed) {
 }
 function clearFocus() {
   DATA.nodes.forEach(n => nodeEls[n.id].classList.remove('dim','hot','hit'));
-  DATA.edges.forEach(e => { e._el.classList.remove('hot'); e._t.classList.toggle('show', lblOn); });
+  DATA.edges.forEach(e => { e._el.classList.remove('hot','off'); e._t.classList.remove('off'); e._t.classList.toggle('show', lblOn); });
   panel.style.display = 'none';
   panel.style.top = '56px';
   curAdj = [];
@@ -805,7 +810,9 @@ function focusNode(id) {
   const neigh = new Set([id]);
   DATA.edges.forEach(e => {
     if (e.s === id || e.o === id) { e._el.classList.add('hot'); e._t.classList.add('show'); neigh.add(e.s); neigh.add(e.o); }
+    else { e._el.classList.add('off'); e._t.classList.add('off'); }
   });
+  // 跟它没关系的点、线、关系名全部收起来，只留这一块
   DATA.nodes.forEach(n => { if (!neigh.has(n.id)) nodeEls[n.id].classList.add('dim'); });
   const n = nodes[id];
   curAdj = adj[id] || [];
@@ -825,16 +832,27 @@ function focusNode(id) {
   panel.innerHTML = `<span class="close" onclick="clearFocus()">✕</span>
     <h3>${n.label}<span class="tag" style="background:${n.color}22;color:${n.color}">${n.tlabel}</span></h3>
     ${rows ? `图谱里与它有 ${adj[id].length} 条关系` : '孤立节点：还没有采信的关系连到它'}
+    <div class="allbtn" onclick="clearFocus()">↩ 看完整张图</div>
     ${rows}`;
   panel.style.display = 'block';
   // 面板从右边出来，把图缩一点、往左挪，别压在图上面
   saveView();
   const cw = (svg.getBoundingClientRect().width) || W;
   const pu = Math.min(0.44, 320 / cw) * W;
-  const s2 = Math.min(0.82, (W - pu) / W * 0.98);
+  // 只按这一小块自身的范围来摆，剩几个点就放大到正好塞满左边
+  let x0 = 1e9, x1 = -1e9, y0 = 1e9, y1 = -1e9;
+  neigh.forEach(k => {
+    const m = nodes[k]; if (!m) return;
+    x0 = Math.min(x0, m.x); x1 = Math.max(x1, m.x);
+    y0 = Math.min(y0, m.y); y1 = Math.max(y1, m.y);
+  });
+  const bw = Math.max(60, (x1 - x0) + 120), bh = Math.max(60, (y1 - y0) + 100);
+  const availW = Math.max(200, W - pu - 20), availH = Math.max(200, H - 20);
+  const s2 = Math.max(0.4, Math.min(1.25, Math.min(availW / bw, availH / bh)));
+  const mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
   scale = s2;
-  tx = (W - pu) / 2 - W * s2 / 2;
-  ty = H / 2 - H * s2 / 2;
+  tx = availW / 2 + 10 - mx * s2;
+  ty = H / 2 - my * s2;
   apply();
   // 面板高度跟着点的那个节点走，滚到图中间点也不会看不见它
   const wr = document.getElementById('wrap').getBoundingClientRect();

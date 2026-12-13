@@ -124,17 +124,25 @@ def render(store) -> None:
         st.success(msg)
 
     total = len(lits)
-    n_real = sum(1 for x in lits if _bucket(x) == "真实文献")
-    n_up = sum(1 for x in lits if _bucket(x) == "人工上传")
-    n_bad = sum(1 for x in lits if _bucket(x) == "可疑")
-    st.markdown(f"**库里共 {total} 篇**：真实文献 {n_real} 篇　人工上传 {n_up} 篇　"
-                f"可疑或待复核 {total - n_real - n_up} 篇" +
-                (f"（其中演示合成 {n_bad} 篇，建议删掉）" if n_bad else ""))
+    buckets: dict[str, int] = {}
+    for _x in lits:
+        _b = _bucket(_x)
+        buckets[_b] = buckets.get(_b, 0) + 1
+    n_real, n_up = buckets.get("真实文献", 0), buckets.get("人工上传", 0)
+    n_bad = buckets.get("可疑", 0)
+    parts = [f"真实文献 {n_real} 篇", f"人工上传 {n_up} 篇"]
+    for _k in ("待复核/没核实", "缺正文", "可疑"):
+        if buckets.get(_k):
+            parts.append(f"{_k} {buckets[_k]} 篇")
+    st.markdown(f"**库里共 {total} 篇**：" + "　".join(parts))
+    if n_bad:
+        st.caption(f"「可疑」{n_bad} 篇是演示用的合成文本，不能当证据，建议删掉。")
 
     c1, c2 = st.columns([2, 3])
     kw = c1.text_input("按题目筛（留空看全部）", value="", key="lit_kw")
-    only = c2.radio("只看", ["全部", "缺正文（待下载）", "真实文献", "人工上传",
-                             "待复核/没核实", "可疑"],
+    only = c2.radio("只看", ["全部", "需要处理（待复核 / 缺正文 / 可疑）",
+                             "真实文献", "人工上传", "待复核/没核实",
+                             "缺正文（待下载）", "可疑"],
                     horizontal=True, key="lit_only")
 
     if kw.strip():
@@ -142,8 +150,11 @@ def render(store) -> None:
         lits = [x for x in lits
                 if k in ((x.get("title") or "") + " " + (x.get("title_zh") or "")).lower()]
     if only != "全部":
-        key = "缺正文" if only.startswith("缺正文") else only
-        lits = [x for x in lits if _bucket(x) == key]
+        if only.startswith("需要处理"):
+            lits = [x for x in lits if _bucket(x) not in ("真实文献", "人工上传")]
+        else:
+            key = "缺正文" if only.startswith("缺正文") else only
+            lits = [x for x in lits if _bucket(x) == key]
     if only.startswith("缺正文"):
         st.caption(f"**{len(lits)} 篇还缺正文**，这就是你的待办清单："
                    "每篇点「让本站去抓免费全文」，抓不到的用「打开论文」或「用学校账号下」，"

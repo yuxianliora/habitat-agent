@@ -18,6 +18,8 @@ import math
 import random
 from collections import defaultdict
 
+import cite
+
 # 类型 -> (中文名, 颜色)。颜色按"物种/食源/威胁/措施"这些含义区分，不看图例也能猜个大概。
 TYPE_STYLE = {
     "Species": ("物种", "#E8833A"),
@@ -460,6 +462,7 @@ def build_payload(store, seeds: list[str] | None = None, max_nodes: int = 900,
     node_edges = []
     chunk_pool: dict[str, str] = {}
     lit_pool: dict[str, str] = {}
+    cite_pool: dict[str, dict] = {}
     for e in edges:
         if e["s_name"] not in names or e["o_name"] not in names:
             continue
@@ -477,12 +480,15 @@ def build_payload(store, seeds: list[str] | None = None, max_nodes: int = 900,
             did = c.get("doc_id") or ""
             if did and did not in lit_pool:
                 lit_pool[did] = (store.get_literature(did) or {}).get("title") or ""
+            if did and did not in cite_pool:
+                cite_pool[did] = cite.doc_cite(store, did)
             ev.append({
                 "q": (c.get("quote") or "")[:400],
                 "cid": chid,
                 "a": int(c.get("char_start") or -1),
                 "b": int(c.get("char_end") or -1),
                 "doc": (lit_pool.get(did) or "")[:90],
+                "did": did,
                 "page": c.get("page"),
                 "lv": c.get("evidence_level") or "",
                 "st": c.get("review_status") or "",
@@ -502,7 +508,7 @@ def build_payload(store, seeds: list[str] | None = None, max_nodes: int = 900,
               if any(n["type"] == k for n in nodes)]
     return {
         "nodes": nodes, "edges": node_edges, "legend": legend, "zones": zones,
-        "chunks": chunk_pool,
+        "chunks": chunk_pool, "cites": cite_pool,
         "truncated": truncated, "box": {"w": int(box_w), "h": int(box_h)},
         "stats": {"nodes": len(nodes), "edges": len(node_edges),
                   "solid": sum(1 for e in node_edges if not e["dashed"] and not e["pending"]),
@@ -600,6 +606,8 @@ _HTML = """<!DOCTYPE html>
   #panel .evbtn:hover { text-decoration:underline; }
   #panel .ev1 { margin:6px 0; }
   #panel .evmeta { font-size:11px; color:#8a97a5; margin-bottom:3px; }
+  #panel .evsrc { font-size:11px; color:#5f6d7c; margin-bottom:2px; }
+  #panel .evsrc a { color:#2f6fb3; text-decoration:none; }
   #panel .evtext { max-height:180px; overflow:auto; background:#fbfcfd; border:1px solid #e8edf2;
                    border-radius:7px; padding:7px 9px; font-size:11.8px; line-height:1.75;
                    white-space:pre-wrap; }
@@ -783,6 +791,7 @@ function restoreView() {
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
 function evHtml(ev) {
   const t = (DATA.chunks || {})[ev.cid] || '';
+  const c = (DATA.cites || {})[ev.did] || {};
   const q = ev.q || '';
   let body;
   if (!t) {
@@ -792,10 +801,14 @@ function evHtml(ev) {
     if (!ok && q) { const k = t.indexOf(q); if (k >= 0) { a = k; b = k + q.length; ok = true; } }
     body = ok ? esc(t.slice(0, a)) + '<mark>' + esc(t.slice(a, b)) + '</mark>' + esc(t.slice(b)) : esc(t);
   }
-  return '<div class="ev1"><div class="evmeta">' + esc(ev.doc || '未知文献') +
+  const who = [c.authors, c.venue ? '《' + c.venue + '》' : '', c.year ? String(c.year) : ''].filter(Boolean);
+  let head = '<div class="evmeta">' + esc(ev.doc || '未知文献') +
     (ev.page ? '　第 ' + ev.page + ' 页' : '') +
-    (ev.lv ? '　<span class="tag">' + esc(ev.lv) + '</span>' : '') +
-    '</div><div class="evtext">' + body + '</div></div>';
+    (ev.lv ? '　<span class="tag">' + esc(ev.lv) + '</span>' : '') + '</div>';
+  if (who.length) head += '<div class="evsrc">' + esc(who.join('　·　')) + '</div>';
+  if (c.doi) head += '<div class="evsrc">原文：<a href="https://doi.org/' + esc(c.doi) +
+    '" target="_blank" rel="noopener">doi.org/' + esc(c.doi) + '</a></div>';
+  return '<div class="ev1">' + head + '<div class="evtext">' + body + '</div></div>';
 }
 function toggleEv(i) {
   const e = curAdj[i]; if (!e) return;

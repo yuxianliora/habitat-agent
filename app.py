@@ -8,6 +8,7 @@ from __future__ import annotations
 # 触发重新部署：2026-12-11 11:2x
 
 import os
+import html as _html
 import pathlib
 import time
 import json
@@ -1796,19 +1797,55 @@ elif page == "问图谱":
                     if r.get("gaps"):
                         st.warning("图谱里还缺：" + r["gaps"])
                     if r.get("facts"):
-                        with st.expander(f"看依据（{len(r['facts'])} 条关系，带原文）"):
+                        with st.expander(f"看依据（{len(r['facts'])} 条关系，点开看原文整段和出处）"):
                             for f in r["facts"]:
                                 tag = "　`待确认未确认`" if f["status"] == "pending" else ""
                                 st.markdown(f"**[{f['no']}] {f['s']} —{f['rel_label']}→ {f['o']}**"
                                             f"　机器把握 {f['conf']}　"
                                             f"{ {'L1': '很稳', 'L2': '含糊', 'reject': '废'}.get(f['level'], f['level']) }{tag}")
-                                if f.get("doc_title"):
-                                    st.caption("来源：" + f["doc_title"])
+                                c = f.get("cite") or {}
+                                st.markdown("**出处**：" + (c.get("title") or f.get("doc_title") or "未知文献"))
+                                if c.get("title_zh"):
+                                    st.caption("中文题名：" + c["title_zh"])
+                                who = []
+                                if c.get("authors"):
+                                    who.append("作者：" + c["authors"])
+                                if c.get("venue"):
+                                    who.append("发表：" + c["venue"])
+                                if c.get("year"):
+                                    who.append("年份：" + str(c["year"]))
+                                if who:
+                                    st.caption("　·　".join(who))
+                                if c.get("doi"):
+                                    st.caption(f"DOI：[{c['doi']}](https://doi.org/{c['doi']})")
+                                elif c.get("url"):
+                                    st.caption(f"原文链接：{c['url']}")
+                                psg = f.get("passage") or {}
+                                if psg.get("hit") or psg.get("before"):
+                                    with st.expander("看原文整段（黄色那句就是它引的）"):
+                                        where = []
+                                        if psg.get("page"):
+                                            where.append(f"第 {psg['page']} 页")
+                                        if psg.get("section"):
+                                            where.append(str(psg["section"]))
+                                        if psg.get("total"):
+                                            where.append(f"整段共 {psg['total']} 字")
+                                        if where:
+                                            st.caption("　·　".join(where))
+                                        _b = _html.escape(psg.get("before") or "")
+                                        _h = _html.escape(psg.get("hit") or "")
+                                        _a = _html.escape(psg.get("after") or "")
+                                        st.markdown(
+                                            '<div style="max-height:280px;overflow:auto;background:#fafbfc;'
+                                            'border:1px solid #e6ebf0;border-radius:8px;padding:10px 12px;'
+                                            'font-size:13px;line-height:1.8;color:#31404f">…'
+                                            + _b + '<mark style="background:#ffe98a;color:#1f2d3a">'
+                                            + _h + '</mark>' + _a + '…</div>',
+                                            unsafe_allow_html=True)
                                 if f.get("quote"):
-                                    st.markdown(f"> {f['quote']}")
                                     _fzh = zh_text(f["quote"])
                                     if _fzh:
-                                        st.caption("中文：" + _fzh)
+                                        st.caption("这句的中文：" + _fzh)
                     sub = r.get("sub") or {}
                     if sub.get("nodes"):
                         st.caption("这次回答用到的图谱部分（点节点能看它连到谁）：")

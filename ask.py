@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 
+import cite
 import graph_view
 import llm as llm_mod
 import ontology
@@ -179,12 +180,16 @@ def retrieve(store, question: str, hops: int = 1, max_facts: int = 28) -> dict:
     facts = []
     for i, e in enumerate(picked, start=1):
         quote, doc, level = "", "", ""
+        chunk_id, c_start, c_end = "", None, None
         for cid in e["ids"]:
             c = claims.get(cid) or {}
             if not quote and c.get("quote"):
                 quote = c["quote"]
                 doc = c.get("doc_id") or ""
                 level = c.get("evidence_level") or ""
+                chunk_id = c.get("chunk_id") or ""
+                c_start = c.get("char_start")
+                c_end = c.get("char_end")
         lit = store.get_literature(doc) if doc else None
         facts.append({
             "no": f"E{i}", "s": e["s"],
@@ -193,6 +198,9 @@ def retrieve(store, question: str, hops: int = 1, max_facts: int = 28) -> dict:
             "status": e["status"], "quote": quote,
             "doc_title": (lit or {}).get("title") or "",
             "doc_id": doc,
+            "cite": cite.doc_cite(store, doc) if doc else {},
+            "passage": (cite.passage(store, chunk_id, c_start, c_end, quote)
+                        if chunk_id else {}),
         })
 
     # 小图只画这次回答真正用到的实体，跟事实清单严丝合缝

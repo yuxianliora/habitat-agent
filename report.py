@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from datetime import datetime
 
+import cite
 import config
 import ontology
 import rule_engine
@@ -23,6 +24,7 @@ def _claim_chain(store, claim_ids: list[str]) -> list[dict]:
         if not c:
             continue
         lit = store.get_literature(c.get("doc_id", "")) or {}
+        cr = cite.doc_cite(store, c.get("doc_id", "")) if c.get("doc_id") else {}
         chain.append({
             "claim_id": cid,
             "doc_title": lit.get("title") or "（无题录）",
@@ -32,6 +34,7 @@ def _claim_chain(store, claim_ids: list[str]) -> list[dict]:
             "confidence": c.get("confidence"),
             "evidence_level": c.get("evidence_level"),
             "review_status": c.get("review_status"),
+            "cite": cr,
         })
     return chain
 
@@ -190,6 +193,18 @@ def _render_markdown(survey: dict, problems: list[dict], formal: list[dict],
                 src = f"《{c['doc_title']}》第 {c['page']} 段" if c["doc_title"] else "来源缺失"
                 lines.append(f"  - 依据 {src}（置信度 {c['confidence']}，{c['evidence_level']}）："
                              f"「{c['quote']}」")
+                cr = c.get("cite") or {}
+                who = []
+                if cr.get("authors"):
+                    who.append(cr["authors"])
+                if cr.get("venue"):
+                    who.append("《" + cr["venue"] + "》")
+                if cr.get("year"):
+                    who.append(str(cr["year"]))
+                if who:
+                    lines.append("    - 出处：" + "，".join(who))
+                if cr.get("doi"):
+                    lines.append(f"    - 原文：https://doi.org/{cr['doi']}")
             if m.get("notes"):
                 for n in m["notes"]:
                     lines.append(f"- 备注：{n}")
@@ -206,6 +221,14 @@ def _render_markdown(survey: dict, problems: list[dict], formal: list[dict],
                 lines.append(f"- 未通过：{r}")
             for c in m["chain"][:3]:
                 lines.append(f"  - 相关原文（第 {c['page']} 段，置信度 {c['confidence']}）：「{c['quote']}」")
+                cr = c.get("cite") or {}
+                who = [x for x in [cr.get("authors"),
+                                   ("《" + cr["venue"] + "》") if cr.get("venue") else "",
+                                   str(cr.get("year") or "")] if x]
+                if who:
+                    lines.append("    - 出处：" + "，".join(who))
+                if cr.get("doi"):
+                    lines.append(f"    - 原文：https://doi.org/{cr['doi']}")
             lines.append("")
     else:
         lines.append("- 无。")

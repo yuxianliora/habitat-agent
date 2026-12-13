@@ -68,12 +68,10 @@ def _layout_concentric(nodes: list[dict], width: float, height: float) -> dict:
 
     for li, types in enumerate(layers):
         k_all = sum(len(by[t]) for t in types)
-        if li == 0:
-            r = 0.62 if k_all <= 2 else 0.22 * k_all + 0.30
-        else:
-            # 一圈上摆 k 个点，短轴方向也得留够间距，所以半径至少这么大
-            need = k_all / (2 * math.pi * _AY) * 1.05
-            r = max(prev_r + 0.95, need)
+        # 一圈上摆 k 个点，短轴方向也得留够间距，所以半径至少这么大；
+        # 同时跟里面那圈保持固定间距，层与层才不会叠在一起
+        need = k_all / (2 * math.pi * _AY) * 1.05
+        r = max(prev_r + 0.95, need)
         rings.append(r)
 
         n_types = len(types)
@@ -94,7 +92,7 @@ def _layout_concentric(nodes: list[dict], width: float, height: float) -> dict:
                 pos[nd["id"]] = (r * math.cos(a), r * math.sin(a))
             label, color = _style(t)
             # 一类一圈时名字摆在正上方，正好落在两个点中间，不压节点
-            a_lbl = start + span / 2 if n_types > 1 else -math.pi / 2
+            a_lbl = -math.pi / 2
             labels.append({"type": t, "text": label, "n": len(items), "color": color,
                            "a": a_lbl, "r": r})
             start += span + gap / max(len(types), 1)
@@ -118,15 +116,10 @@ def _layout_concentric(nodes: list[dict], width: float, height: float) -> dict:
                  for i, r in enumerate(rings)]
     out_labels = []
     for lb in labels:
-        lx = (lb["r"] - 0.58) * math.cos(lb["a"]) * _AX
-        ly = (lb["r"] - 0.58) * math.sin(lb["a"]) * _AY
-        if lb["r"] == rings[0]:
-            # 最里面那圈的名字放到圈的正上方，别压住圆心那个主角
-            out_labels.append({"text": lb["text"], "n": lb["n"], "color": lb["color"],
-                               "x": round(cx, 1), "y": round(cy - rings[0] * _AY * s - 9, 1)})
-            continue
+        # 名字一律摆在圈的正上方（那一格永远是空的，节点都错开了半个步长），
+        # 这样各层名字竖着排成一条，不会互相压
         out_labels.append({"text": lb["text"], "n": lb["n"], "color": lb["color"],
-                           "x": round(cx + lx * s, 1), "y": round(cy + ly * s, 1)})
+                           "x": round(cx, 1), "y": round(cy - lb["r"] * _AY * s - 10, 1)})
     return {"cx": round(cx, 1), "cy": round(cy, 1), "rings": out_rings, "labels": out_labels}
 
 
@@ -593,7 +586,7 @@ _HTML = """<!DOCTYPE html>
                  background:#fff; font-size:15px; cursor:pointer; color:#3d4c5c; }
   #zoom button:hover { background:#f3f7fb; }
   #zoom button.on { background:#e8f2ff; border-color:#8fbdea; color:#1f5fa8; }
-  #panel { position:absolute; right:12px; top:56px; width:340px; max-height:76%;
+  #panel { position:absolute; right:12px; top:56px; width:320px; max-height:76%;
            overflow:auto; background:rgba(255,255,255,.97); border:1px solid #e3e8ee;
            border-radius:10px; padding:12px; font-size:12.5px; display:none; line-height:1.55; }
   #panel h3 { margin:0 0 8px; font-size:14px; }
@@ -637,7 +630,7 @@ const gEdges = document.getElementById('edges'), gLabels = document.getElementBy
 const gNodes = document.getElementById('nodes'), panel = document.getElementById('panel');
 const gZones = document.getElementById('zones');
 const NS = 'http://www.w3.org/2000/svg';
-let scale = 1, tx = 0, ty = 0;
+let scale = 1, tx = 0, ty = 0, savedView = null;
 const nodes = {}, nodeEls = {}, adj = {};
 DATA.nodes.forEach(n => { nodes[n.id] = n; adj[n.id] = []; n._x0 = n.x; n._y0 = n.y; });
 DATA.edges.forEach(e => {
@@ -676,11 +669,12 @@ DATA.edges.forEach((e, i) => {
   e._el = p; e._t = t;
 });
 const dense = DATA.nodes.length > 160;
+const ZC = DATA.zones || {};
 DATA.nodes.forEach(n => {
   const cls = 'node' + (dense && n.deg < __CUT__ ? ' hidelbl' : '') + (n.label.length > 8 ? ' small' : '');
   const g = el('g', {class:cls, 'data-id':n.id}, gNodes);
   const c = el('circle', {r:n.r, fill:n.color}, g);
-  const t = el('text', {y:n.r + 12}, g);
+  const t = el('text', {y:n.r + 13}, g);
   t.textContent = n.label.length > 11 ? n.label.slice(0, 10) + '…' : n.label;
   el('title', {}, g).textContent = n.label;
   t.style.fontSize = (n.fs || 12) + 'px';
@@ -710,7 +704,7 @@ svg.addEventListener('wheel', e => {
 }, {passive:false});
 document.getElementById('zin').onclick = () => zoomAt(W/2, H/2, 1.2);
 document.getElementById('zout').onclick = () => zoomAt(W/2, H/2, 0.83);
-document.getElementById('zreset').onclick = () => { scale = 1; tx = 0; ty = 0; apply(); clearFocus(); };
+document.getElementById('zreset').onclick = () => { clearFocus(); savedView = null; scale = 1; tx = 0; ty = 0; apply(); };
 document.getElementById('ztxt').onclick = () => {
   lblOn = !lblOn;
   document.getElementById('ztxt').classList.toggle('on', lblOn);
@@ -724,8 +718,9 @@ function resetAll() {
     if (g) g.setAttribute('transform', `translate(${n.x} ${n.y})`);
   });
   DATA.edges.forEach(ed => { if (ed._el) redraw(ed); });
-  scale = 1; tx = 0; ty = 0; apply();
   if (typeof clearFocus === 'function') clearFocus();
+  savedView = null;
+  scale = 1; tx = 0; ty = 0; apply();
   lblOn = DATA.edges.length <= 8;
   document.getElementById('ztxt').classList.toggle('on', lblOn);
   DATA.edges.forEach(e => e._t.classList.toggle('show', lblOn));
@@ -768,9 +763,18 @@ function clearFocus() {
   DATA.nodes.forEach(n => nodeEls[n.id].classList.remove('dim','hot','hit'));
   DATA.edges.forEach(e => { e._el.classList.remove('hot'); e._t.classList.toggle('show', lblOn); });
   panel.style.display = 'none';
+  panel.style.top = '56px';
   curAdj = [];
+  restoreView();
 }
 let curAdj = [];
+// 点节点时右侧要弹面板，先把图往左缩一点让出地方，关掉再还原
+function saveView() { if (!savedView) savedView = {scale: scale, tx: tx, ty: ty}; }
+function restoreView() {
+  if (!savedView) return;
+  scale = savedView.scale; tx = savedView.tx; ty = savedView.ty;
+  savedView = null; apply();
+}
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c])); }
 function evHtml(ev) {
   const t = (DATA.chunks || {})[ev.cid] || '';
@@ -823,6 +827,22 @@ function focusNode(id) {
     ${rows ? `图谱里与它有 ${adj[id].length} 条关系` : '孤立节点：还没有采信的关系连到它'}
     ${rows}`;
   panel.style.display = 'block';
+  // 面板从右边出来，把图缩一点、往左挪，别压在图上面
+  saveView();
+  const cw = (svg.getBoundingClientRect().width) || W;
+  const pu = Math.min(0.44, 320 / cw) * W;
+  const s2 = Math.min(0.82, (W - pu) / W * 0.98);
+  scale = s2;
+  tx = (W - pu) / 2 - W * s2 / 2;
+  ty = H / 2 - H * s2 / 2;
+  apply();
+  // 面板高度跟着点的那个节点走，滚到图中间点也不会看不见它
+  const wr = document.getElementById('wrap').getBoundingClientRect();
+  const nr = nodeEls[id].getBoundingClientRect();
+  let top = Math.round(nr.top - wr.top - 46);
+  const wrapH = wr.height || H;
+  top = Math.max(56, Math.min(top, Math.max(56, wrapH - 330)));
+  panel.style.top = top + 'px';
 }
 // 搜索：列出所有包含关键字的实体，点一条就跳过去
 const q = document.getElementById('q'), hits = document.getElementById('hits');

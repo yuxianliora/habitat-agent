@@ -180,7 +180,7 @@ def render(patch: dict, row: dict, problems: list[dict], items: list[dict],
     lines.append(f"- 监测行：{row.get('patch_id', '')} / {row.get('survey_date', '')}")
     lines.append(f"- 证据快照：本地 {coverage.get('local', 0)}、同林型 {coverage.get('same_forest', 0)}、"
                  f"外推 {coverage.get('external', 0)}")
-    lines.append(f"- 图库：{config.NEO4J_URI}（前缀 {config.NEO4J_LABEL_PREFIX}）")
+    lines.append(f"- {config.describe()}")
     lines.append(f"- 模型：{config.LLM_MODE}")
     lines.append("")
     return "\n".join(lines)

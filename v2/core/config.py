@@ -173,4 +173,8 @@ TREES: list[dict] = [
 
 
 def describe() -> str:
-    return f"图库：{NEO4J_URI} 前缀 {NEO4J_LABEL_PREFIX}｜模型：{LLM_MODE}"
+    if GRAPH_BACKEND == "sqlite":
+        return f"库：SQLite（v2/data/v2.db，随仓库发布）｜模型：{LLM_MODE}"
+    if GRAPH_BACKEND == "memory":
+        return f"库：内存（仅演示，不落盘）｜模型：{LLM_MODE}"
+    return f"库：Neo4j {NEO4J_URI} 前缀 {NEO4J_LABEL_PREFIX}｜模型：{LLM_MODE}"

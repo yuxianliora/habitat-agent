@@ -87,11 +87,15 @@ def render_cards(store, items: list[dict]) -> None:
     for i, it in enumerate(items, 1):
         with st.container(border=True):
             st.subheader(f"{i}. {it['problem']} → {it['measure']}")
-            st.markdown(f"**状态：{_badge(it['status'])}　{_grade_icon(it['grade'])} 把握度 {it['grade']}**")
             if it["status"] == "无证据":
+                st.markdown(f"**状态：{_badge(it['status'])}**")
                 st.warning(f"当前图谱没有可用证据。建议先搜：{it.get('search_hint', '')}")
-            st.markdown(f"**结论**：在{it['condition']}条件下，{it['grade']}把握度证据支持"
-                        f"“{it['measure']}”用于应对“{it['problem']}”；超出该条件时可能无效。")
+                st.markdown(f"**结论**：关于“{it['measure']}能否解决{it['problem']}”，当前图谱没有可用证据，"
+                            f"不能给出建议。")
+            else:
+                st.markdown(f"**状态：{_badge(it['status'])}　{_grade_icon(it['grade'])} 把握度 {it['grade']}**")
+                st.markdown(f"**结论**：在{it['condition']}条件下，{it['grade']}把握度证据支持"
+                            f"“{it['measure']}”用于应对“{it['problem']}”；超出该条件时可能无效。")
             st.markdown(f"**效果量**：{it['effect']}　|　**见效**：{it['time_to_effect']}　|　"
                         f"**成本**：{it['cost']}　|　**风险**：{it['risk']}")
             if it["evidence"]:

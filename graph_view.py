@@ -37,21 +37,17 @@ def _style(etype: str) -> tuple[str, str]:
 
 # ---------------------------------------------------------------- 布局
 
-# 同心环：从里到外一层一层分开。
-# 最里面是这事儿的主角（物种），第二圈是它待的地方（地点、生境斑块），
-# 最外圈是间接相关的（吃的东西、威胁、人的措施、监测指标）。
-_LAYERS = [
-    ["Species"],
-    ["Location", "HabitatPatch"],
-    ["FoodPlant", "Threat", "Measure", "Indicator"],
-]
-_AX, _AY = 1.42, 0.86
+# 同心环：一种颜色一圈，从里到外分开，互不混。
+# 顺序按"离主角多远"排：主角 → 它待的地方 → 吃的东西 → 受的威胁 → 人的措施 → 怎么监测。
+_LAYER_ORDER = ["Species", "Location", "HabitatPatch", "FoodPlant", "Threat", "Measure", "Indicator"]
+_AX, _AY = 1.10, 0.86
 
 
 def _layout_concentric(nodes: list[dict], width: float, height: float) -> dict:
-    """同心环布局：每层一圈，同一层的类型各占一段弧，同类节点在弧上排开。
+    """同心环布局：每种类型独占一圈，同类的点均匀摆在这圈上。
 
-    返回环的半径和类型名位置，前端把环画成虚线椭圆、名字写在弧中间。
+    以后多出几类就多几圈，各归各圈，不会挤到别人地盘里。
+    返回每圈半径和类型名位置，前端把圈画成虚线椭圆、名字写在圈上。
     """
     by: dict[str, list[dict]] = {}
     for nd in nodes:
@@ -59,17 +55,11 @@ def _layout_concentric(nodes: list[dict], width: float, height: float) -> dict:
     for t in by:
         by[t].sort(key=lambda x: -x["deg"])
 
-    layers: list[list[str]] = []
-    for grp in _LAYERS:
-        ts = [t for t in grp if t in by]
-        if ts:
-            layers.append(ts)
-    known = {t for grp in _LAYERS for t in grp}
-    rest = [t for t in by if t not in known]
-    if rest:
-        layers.append(rest)
+    layers: list[list[str]] = [[t] for t in _LAYER_ORDER if t in by]
+    known = set(_LAYER_ORDER)
+    layers += [[t] for t in by if t not in known]
     if not layers:
-        layers = [list(by)]
+        layers = [[t] for t in by]
 
     pos: dict[str, tuple[float, float]] = {}
     rings: list[float] = []
@@ -83,7 +73,7 @@ def _layout_concentric(nodes: list[dict], width: float, height: float) -> dict:
         else:
             # 一圈上摆 k 个点，短轴方向也得留够间距，所以半径至少这么大
             need = k_all / (2 * math.pi * _AY) * 1.05
-            r = max(prev_r + 1.20, need)
+            r = max(prev_r + 0.95, need)
         rings.append(r)
 
         n_types = len(types)
@@ -97,14 +87,16 @@ def _layout_concentric(nodes: list[dict], width: float, height: float) -> dict:
                 # 正中间只有一个主角，就摆在圆心，别让它歪到一边
                 pos[items[0]["id"]] = (0.0, 0.0)
                 label, color = _style(t)
-                labels.append({"text": label, "n": 1, "color": color, "a": -math.pi / 2, "r": r})
+                labels.append({"type": t, "text": label, "n": 1, "color": color, "a": -math.pi / 2, "r": r})
                 continue
             for i, nd in enumerate(items):
                 a = start + span * (i + 0.5) / len(items)
                 pos[nd["id"]] = (r * math.cos(a), r * math.sin(a))
             label, color = _style(t)
-            labels.append({"text": label, "n": len(items), "color": color,
-                           "a": start + span / 2, "r": r})
+            # 一类一圈时名字摆在正上方，正好落在两个点中间，不压节点
+            a_lbl = start + span / 2 if n_types > 1 else -math.pi / 2
+            labels.append({"type": t, "text": label, "n": len(items), "color": color,
+                           "a": a_lbl, "r": r})
             start += span + gap / max(len(types), 1)
         prev_r = r
 
@@ -121,7 +113,9 @@ def _layout_concentric(nodes: list[dict], width: float, height: float) -> dict:
         nd["x"] = round(cx + x * s, 1)
         nd["y"] = round(cy + y * s, 1)
 
-    out_rings = [{"rx": round(r * _AX * s, 1), "ry": round(r * _AY * s, 1)} for r in rings]
+    ring_colors = [_style(lb["type"])[1] for lb in labels]
+    out_rings = [{"rx": round(r * _AX * s, 1), "ry": round(r * _AY * s, 1), "color": ring_colors[i]}
+                 for i, r in enumerate(rings)]
     out_labels = []
     for lb in labels:
         lx = (lb["r"] - 0.58) * math.cos(lb["a"]) * _AX
@@ -241,7 +235,7 @@ def _place_circle(placed: list[tuple[float, float, float]], r: float) -> tuple[f
     return math.cos(a) * base * 2.0, math.sin(a) * base * 2.0
 
 
-def _layout(nodes: list[dict], edges: list[dict], width: float = 1080, height: float = 760,
+def _layout(nodes: list[dict], edges: list[dict], width: float = 1080, height: float = 940,
             seed: int = 20261210) -> list[dict]:
     """原地写入 x / y。返回按类型分的区块（没分区块时是空列表）。
 
@@ -377,7 +371,7 @@ def _layout(nodes: list[dict], edges: list[dict], width: float = 1080, height: f
 
 def build_payload(store, seeds: list[str] | None = None, max_nodes: int = 900,
                   hops: int | None = None, include_pending: bool = True,
-                  box_w: int = 1080, box_h: int = 760) -> dict:
+                  box_w: int = 1080, box_h: int = 940) -> dict:
     """从库里取出实体和关系边，整理成前端能直接画的 payload。
 
     seeds 传了就只画这些节点及其邻居（hops 控制几跳，默认 1 跳），
@@ -559,8 +553,8 @@ _HTML = """<!DOCTYPE html>
   #stage { width:100%; height:100%; cursor:grab; }
   #stage.dragging { cursor:grabbing; }
   .edge { stroke:#ccd5df; stroke-width:1.2; fill:none; }
-  .ring { fill:none; stroke:#dae2ea; stroke-width:1.3; stroke-dasharray:7 6; }
-  .ringlabel { font-size:11.5px; paint-order:stroke; stroke:#fff; stroke-width:3.5px; stroke-linejoin:round; }
+  .ring { fill:none; stroke-width:1.4; stroke-dasharray:8 6; stroke-opacity:.5; }
+  .ringlabel { font-size:10.5px; paint-order:stroke; stroke:#fff; stroke-width:3.2px; stroke-linejoin:round; }
   .edge.strong { stroke:#93a4b7; }
   .edge.dashed { stroke-dasharray:6 5; }
   .edge.pending { stroke:#ccd6e0; stroke-dasharray:3 4; }
@@ -630,7 +624,7 @@ _HTML = """<!DOCTYPE html>
     <div id="hits"></div>
   </div>
   <div id="legend">__LEGEND__</div>
-  <div id="zoom"><button id="zin">+</button><button id="zout">−</button><button id="zreset">⤢</button><button id="ztxt" title="显示/隐藏关系名">Aa</button></div>
+  <div id="zoom"><button id="zin">+</button><button id="zout">−</button><button id="zreset">⤢</button><button id="ztxt" title="显示/隐藏关系名">Aa</button><button id="zundo" title="恢复原来的样子（拖乱的点和缩放都复原）">↺</button></div>
   <div id="meta">__META__</div>
   <div id="panel"></div>
   <div id="empty" style="display:none">这个库还没有入库的关系边。<br>先去「文献管理」跑一遍流水线，再回来看图。</div>
@@ -645,7 +639,7 @@ const gZones = document.getElementById('zones');
 const NS = 'http://www.w3.org/2000/svg';
 let scale = 1, tx = 0, ty = 0;
 const nodes = {}, nodeEls = {}, adj = {};
-DATA.nodes.forEach(n => { nodes[n.id] = n; adj[n.id] = []; });
+DATA.nodes.forEach(n => { nodes[n.id] = n; adj[n.id] = []; n._x0 = n.x; n._y0 = n.y; });
 DATA.edges.forEach(e => {
   (adj[e.s] = adj[e.s] || []).push(e); (adj[e.o] = adj[e.o] || []).push(e);
 });
@@ -659,7 +653,7 @@ let lblOn = DATA.edges.length <= 8;
 // 同心环：一层一圈，从里到外分开；类型名写在各自那段弧的中间
 const ZN = DATA.zones || {};
 (ZN.rings || []).forEach(rg => {
-  el('ellipse', {cx:ZN.cx, cy:ZN.cy, rx:rg.rx, ry:rg.ry, class:'ring'}, gZones);
+  el('ellipse', {cx:ZN.cx, cy:ZN.cy, rx:rg.rx, ry:rg.ry, class:'ring', stroke:rg.color}, gZones);
 });
 (ZN.labels || []).forEach(lb => {
   const t = el('text', {x:lb.x, y:lb.y, class:'ringlabel', 'text-anchor':'middle',
@@ -722,6 +716,21 @@ document.getElementById('ztxt').onclick = () => {
   document.getElementById('ztxt').classList.toggle('on', lblOn);
   DATA.edges.forEach(e => e._t.classList.toggle('show', lblOn));
 };
+// 一键复原：把拖乱的节点放回原位、缩放平移归零、关系名回到默认
+function resetAll() {
+  DATA.nodes.forEach(n => {
+    n.x = n._x0; n.y = n._y0;
+    const g = nodeEls[n.id];
+    if (g) g.setAttribute('transform', `translate(${n.x} ${n.y})`);
+  });
+  DATA.edges.forEach(ed => { if (ed._el) redraw(ed); });
+  scale = 1; tx = 0; ty = 0; apply();
+  if (typeof clearFocus === 'function') clearFocus();
+  lblOn = DATA.edges.length <= 8;
+  document.getElementById('ztxt').classList.toggle('on', lblOn);
+  DATA.edges.forEach(e => e._t.classList.toggle('show', lblOn));
+}
+document.getElementById('zundo').onclick = () => resetAll();
 
 let drag = null;
 svg.addEventListener('mousedown', e => {

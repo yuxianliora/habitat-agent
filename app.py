@@ -1676,8 +1676,8 @@ elif page == "知识图谱":
     if not payload["nodes"]:
         st.info("还没有入库的关系。先去「文献管理」跑流水线，或在「图谱审核」里确认证据。")
     else:
-        st.caption("拖空白处平移，滚轮缩放，点节点看它连着谁、依据哪句话；左上搜索框输入名字回车会自动跳过去。")
-        st_html(graph_view.render_html(payload, height=780), height=800, scrolling=False)
+        st.caption("拖空白处平移，滚轮缩放，点节点看它连着谁、依据哪句话；右上角 ↺ 一键复原；左上搜索框输入名字回车会自动跳过去。")
+        st_html(graph_view.render_html(payload, height=960), height=980, scrolling=False)
         with st.expander("看不清图？看文字版邻接表"):
             for e in store.list_edges():
                 st.markdown(f"- **{e['s_name']}** —{ontology.REL_LABEL.get(e['rel'], e['rel'])}→ "

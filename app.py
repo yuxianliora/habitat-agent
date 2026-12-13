@@ -1,32 +1,2023 @@
-"""入口：默认进入 v2 证据评价版。
+"""Streamlit 界面：文献管理 / 图谱审核 / 决策报告 / 评测自检。
 
-旧版（文献管理 / 图谱审核 / 知识图谱 / 问图谱 / 决策报告 / 评测自检）
-原样保留在 app_legacy.py，需要回滚时把这个文件换回去即可。
-
-云端（Streamlit Community Cloud）没有 Neo4j，所以默认用 SQLite；
-本地仍可用 HABITAT_V2_BACKEND=neo4j 走图数据库。
+启动：streamlit run app.py
+云端：Streamlit Community Cloud 上无法访问本机 Neo4j，这里会自动退回 SQLite，
+      并用内置样例数据把流程跑通，保证打开就能看到东西。
 """
+from __future__ import annotations
+# 触发重新部署：2026-12-11 11:2x
+
 import os
 import pathlib
-import runpy
+import time
+import json
+import urllib.parse
 
 import streamlit as st
+from streamlit.components.v1 import html as st_html
 
-# 云端 secrets 写进环境变量：v2 的 config 在 import 时读环境变量，顺序不能反
-try:
-    _SECRETS = dict(st.secrets)
-except Exception:
-    _SECRETS = {}
+import audit
+import config
+import ask
+import docget
+import eval_extraction
+import eval_cross
+import evidence_view
+import expert
+import graph
+import graph_snapshot
+import graph_view
+import llm as llm_mod
+import lit_view
+import ontology
+import pipeline
+import report
+import search
+import survey as survey_mod
+import survey_nl
+import threading
+import traps
+import verify
 
-for _k in ("DEEPSEEK_API_KEY", "HABITAT_V2_LLM_API_KEY", "HABITAT_V2_LLM_BASE_URL",
-           "HABITAT_V2_LLM_MODEL", "HABITAT_V2_LLM_MODE", "HABITAT_V2_BACKEND"):
-    if _k in _SECRETS and _k not in os.environ:
-        os.environ[_k] = str(_SECRETS[_k])
+st.set_page_config(page_title="海南长臂猿生境修复智能体", layout="wide")
 
-if os.environ.get("DEEPSEEK_API_KEY") and not os.environ.get("HABITAT_V2_LLM_API_KEY"):
-    os.environ["HABITAT_V2_LLM_API_KEY"] = os.environ["DEEPSEEK_API_KEY"]
-os.environ.setdefault("HABITAT_V2_LLM_MODE", "openai")
-os.environ.setdefault("HABITAT_V2_BACKEND", "sqlite")
 
-ROOT = pathlib.Path(__file__).resolve().parent
-runpy.run_path(str(ROOT / "v2" / "app.py"), run_name="__main__")
+# ---------------------------------------------------------------- 流水线后台跑
+# 为什么放后台：Streamlit 的按钮在脚本跑的时候点不动。把流水线丢到线程里，
+# 页面就一直能响应，右上角那个“立即停止”才真的按得下去。
+
+def _pipe_worker(job: dict) -> None:
+    """后台线程：只写 job 里的数据，一律不碰 st.*。"""
+    lines, t0, store = job["lines"], job["t0"], job["store"]
+
+    def log(msg: str) -> None:
+        lines.append(f"[{time.time() - t0:6.1f}s] {msg}")
+
+    def on_stage(stage: str, status: str, cnt: int) -> None:
+        job["done"] += 1
+        zh = pipeline.STAGE_ZH.get(stage, stage)
+        if status == "cancelled":
+            return
+        mark = "失败" if cnt < 0 else ("本次跳过" if status == "skipped" else f"{cnt} 条")
+        lines.append(f"[{time.time() - t0:6.1f}s] ✔ {zh} 这一步完成：{mark}")
+
+    try:                     # 记下开跑前库里已有的证据，用于“删掉这次新抽的”
+        job["before"] = {c["claim_id"] for c in store.list_claims()}
+    except Exception:        # noqa: BLE001
+        job["before"] = set()
+
+    try:
+        res = pipeline.run_pipeline(job["docs"], store=store, llm=job["client"],
+                                    force=job["force"], on_stage=on_stage, on_log=log,
+                                    should_stop=job["stop"].is_set)
+        job["run_id"] = res.get("run_id")
+        job["cancelled"] = bool(res.get("cancelled"))
+        job["out"] = res.get("summary") or {}
+        job["skipped"] = res.get("skipped_docs") or []
+        if not job["cancelled"]:
+            try:
+                job["n_edges"] = pipeline.rebuild_edges(store)
+            except Exception as e:  # noqa: BLE001
+                log(f"关系边重建没成功（{type(e).__name__}: {e}），抽取结果已经存好了")
+        if job.get("purge"):
+            # 用户点了“停下并删掉这次抽的”：只删本次新出现的证据，开跑前就有的不动
+            fresh = [c["claim_id"] for c in store.list_claims()
+                     if c["claim_id"] not in (job.get("before") or set())]
+            n_del = store.delete_claims(fresh) if hasattr(store, "delete_claims") else 0
+            try:
+                job["n_edges"] = pipeline.rebuild_edges(store)
+            except Exception:  # noqa: BLE001
+                pass
+            job["purged"] = n_del
+            log(f"已删掉这次新抽的 {n_del} 条证据，关系边按剩下的证据重建好了")
+            job["cancelled"] = True
+        if hasattr(store, "flush_now"):
+            store.flush_now()
+        log("流水线结束" if not job["cancelled"] else "已停止，抽到的证据都保留在库里")
+    except Exception as e:  # noqa: BLE001
+        job["error"] = f"{type(e).__name__}: {e}"
+        log(f"出错停下：{job['error']}")
+    finally:
+        job["finished"] = True
+
+
+@st.fragment(run_every="1s")
+def _pipe_live() -> None:
+    """每秒自己刷一次，负责画进度、画直播、接“立即停止”。"""
+    job = st.session_state.get("pipe_job")
+    if not job:
+        return
+    if not job["started"]:
+        job["started"] = True
+        threading.Thread(target=_pipe_worker, args=(job,), daemon=True).start()
+
+    n = job["n_stage"]
+    done = job["done"]
+    if job["finished"]:
+        bar_text = "已结束" if job["cancelled"] else "跑完了"
+    else:
+        bar_text = f"第 {done}/{n} 步进行中（已经跑了 {time.time() - job['t0']:.0f} 秒）"
+    st.progress(1.0 if job["finished"] else min(done / n, 1.0), text=bar_text)
+
+    if not job["finished"]:
+        c1, c2 = st.columns([1, 1])
+        if c1.button("⏹ 立即停止（已抽到的证据都留着）", type="secondary"):
+            job["stop"].set()
+            st.rerun(scope="fragment")
+        if c2.button("⏹ 停下并删掉这次抽的", type="secondary"):
+            job["stop"].set()
+            job["purge"] = True
+            st.rerun(scope="fragment")
+        st.caption("左边那个只是停手，已经抽到的留着；右边那个停手之后，把**这次跑出来**的证据也一起删掉"
+                   "（开跑前就有的不动）。两个都在下一小步生效，不用等它跑完。")
+    elif job.get("purged"):
+        st.warning(f"已停止，并删掉这次新抽的 {job['purged']} 条证据。"
+                   "开跑前库里已有的证据一条没动，关系边已按剩下的证据重建。")
+    elif job["cancelled"]:
+        st.warning("已按你的要求停止。已经抽到并写进库的，全都留着；"
+                   "下次再点开始会跳过这些，不会重复花钱。")
+    elif job["error"]:
+        st.error(f"跑一半出错停了：{job['error']}")
+
+    lines = job["lines"]
+    st.caption("执行过程直播（最新一行在最上面）：哪篇文章、哪一块正文、抽出了什么、"
+               "依据哪句原文，都逐行写着。")
+    st.code("\n".join(list(reversed(lines[-120:]))), language=None, height=420,
+            wrap_lines=True)
+
+    if job["finished"] and not job["cancelled"] and not job["error"]:
+        st.session_state["run_id"] = job["run_id"]
+        st.success(f"全部跑完，运行编号 {job['run_id']}。"
+                   f"关系边已按当前证据重建 {job['n_edges']} 条，不用再点别的。")
+        if job.get("skipped"):
+            st.warning("这 " + str(len(job["skipped"])) + " 篇之前已经抽过，本次跳过：" +
+                       "；".join(x["title"] for x in job["skipped"][:6]))
+        for stage, cnt in (job["out"] or {}).items():
+            st.markdown(f"- {pipeline.STAGE_ZH.get(stage, stage)}："
+                        f"{'失败' if cnt < 0 else str(cnt) + ' 条'}")
+        if st.button("清掉这块直播窗"):
+            st.session_state.pop("pipe_job", None)
+            st.rerun()
+
+# 云端判定：Streamlit Cloud 的代码目录固定在 /mount/src 下
+IS_CLOUD = pathlib.Path("/mount/src").exists()
+if IS_CLOUD and "localhost" in str(config.NEO4J_URI):
+    config.GRAPH_BACKEND = "sqlite"      # 云端连不到本机图数据库，退回文件库
+
+
+DEMO_TEXT = """⚠ 本文档为项目组编写的演示用合成文本，不是真实文献，仅用于验证流水线能否跑通。
+真实项目请替换为你自己检索或上传的文献，系统会对每篇文献做存在性校验。
+
+海南长臂猿以榕属植物的果实为主要食源。
+
+海南长臂猿栖息于霸王岭。
+
+栖息地破碎化严重威胁海南长臂猿的种群存续。
+
+道路建设导致生境斑块隔离加剧。
+
+食源植物补植可修复低地雨林的食源缺口。
+
+食源植物补植需要高山榕等榕属植物。
+
+廊道建设能够修复被隔离的生态廊道。
+
+封山育林有助于修复退化的山地雨林。
+
+限制放牧可缓解放牧对林下更新的干扰。
+
+巡护监测能减少盗猎威胁。
+
+郁闭度反映生境斑块的结构质量。
+
+海南长臂猿分布于白沙。
+
+讨论：封山育林可能缓解放牧干扰。
+"""
+
+# 演示用监测数据：三个斑块分别代表「确实退化」「本来很好」「高海拔错配」三种情形
+DEMO_SURVEYS = [
+    {"patch_id": "BWL-01", "survey_date": "2026-11-15", "region_id": "霸王岭",
+     "patch_area_ha": 320.0, "canopy_cover_pct": 52.0, "elevation_m": 780.0, "slope_deg": 22.0,
+     "patch_isolation_km": 4.5, "fig_density_per_ha": 1.2, "food_species_richness": 4.0,
+     "group_count": 2.0, "individual_count": 9.0, "road_distance_m": 80.0,
+     "human_disturbance_index": 0.72, "annual_rain_mm": 1900.0},
+    {"patch_id": "BWL-02", "survey_date": "2026-11-16", "region_id": "霸王岭",
+     "patch_area_ha": 540.0, "canopy_cover_pct": 71.0, "elevation_m": 910.0, "slope_deg": 18.0,
+     "patch_isolation_km": 1.2, "fig_density_per_ha": 3.6, "food_species_richness": 7.0,
+     "group_count": 5.0, "individual_count": 21.0, "road_distance_m": 320.0,
+     "human_disturbance_index": 0.35, "annual_rain_mm": 2050.0},
+    {"patch_id": "BWL-03", "survey_date": "2026-11-17", "region_id": "霸王岭",
+     "patch_area_ha": 180.0, "canopy_cover_pct": 48.0, "elevation_m": 1580.0, "slope_deg": 30.0,
+     "patch_isolation_km": 5.1, "fig_density_per_ha": 1.0, "food_species_richness": 3.0,
+     "group_count": 2.0, "individual_count": 8.0, "road_distance_m": 60.0,
+     "human_disturbance_index": 0.80, "annual_rain_mm": 1750.0},
+]
+
+
+def seed_demo(store) -> str:
+    """把内置演示文献灌进去跑一遍，让人一打开就能看到完整结果。
+
+    文本内嵌在代码里，不依赖数据文件——云端解包目录里有没有 data 都不影响。
+    """
+    doc_dir = config.DOC_DIR
+    doc_dir.mkdir(parents=True, exist_ok=True)
+    doc = doc_dir / "sample_doc.txt"
+    if not doc.exists():
+        doc.write_text(DEMO_TEXT, encoding="utf-8")
+    doc_id = store.upsert_literature({
+        "title": "海南长臂猿生境因子与修复措施（项目组演示合成文本）",
+        "doi": "", "year": 2026, "source": "user_upload",
+        "verify_status": "user_uploaded", "verify_reason": "内置演示文本，非真实文献",
+        "path": str(doc), "file_hash": verify.file_sha256(doc),
+    })
+    pipeline.run_pipeline([doc_id], store=store, llm=llm_mod.get_llm("mock"))
+    for r in DEMO_SURVEYS:
+        store.add_survey(r)
+    return doc_id
+
+
+@st.cache_resource
+def bootstrap():
+    # 云端临时目录是空的，先把上一次的整库快照取回来，再开库
+    if config.PERSIST_ON:
+        _ok, _msg = graph_snapshot.pull()
+        st.session_state["persist_msg"] = _msg
+    try:
+        store = graph.get_store()
+    except Exception as exc:  # noqa: BLE001
+        # 云端图数据库连不上（地址错、密码错、配额满）不能让整个页面白屏，
+        # 退回临时文件库照常演示，同时把原因挂在侧栏，别假装连上了。
+        st.session_state["db_error"] = str(exc)
+        store = graph.SQLiteStore(str(config.SQLITE_PATH))
+    if config.PERSIST_ON and str(getattr(store, "backend", "")) == "sqlite":
+        store = graph_snapshot.SnapshotStore(store)
+    if store.list_literature():
+        return store
+    try:
+        seed_demo(store)
+    except Exception as exc:  # noqa: BLE001
+        # 灌数据失败不能把整个页面拖垮，页面上给个手动按钮兜底
+        st.session_state["seed_error"] = str(exc)
+    return store
+
+
+store = bootstrap()
+
+# 大模型预设：选一家，地址和模型名自动填好，用户只管填 key；最后一项留给自己填
+MODEL_PRESETS = {
+    "豆包方舟 · Seed 2.1 lite（便宜、够用）":
+        ("https://ark.cn-beijing.volces.com/api/v3", "doubao-seed-2-1-lite-260915"),
+    "DeepSeek · deepseek-chat":
+        ("https://api.deepseek.com", "deepseek-chat"),
+    "Kimi（月之暗面）· moonshot-v1-8k":
+        ("https://api.moonshot.cn/v1", "moonshot-v1-8k"),
+    "智谱 GLM · glm-4-flash":
+        ("https://open.bigmodel.cn/api/paas/v4", "glm-4-flash"),
+    "通义千问 · qwen-plus":
+        ("https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus"),
+    "OpenAI · gpt-4o-mini":
+        ("https://api.openai.com/v1", "gpt-4o-mini"),
+    "自定义（自己填接口地址和模型名）": ("", ""),
+}
+_PRESET_NAMES = list(MODEL_PRESETS)
+_CUSTOM = _PRESET_NAMES[-1]
+
+
+def _preset_for(base: str, model: str) -> str:
+    """反查：现在配的地址和模型对得上哪一家，对不上就是自定义。"""
+    for name, (b, m) in MODEL_PRESETS.items():
+        if b and base.rstrip("/") == b.rstrip("/") and model == m:
+            return name
+    return _CUSTOM
+
+# ---------------- 记住 key：写进你这个页面的网址里，刷新、关掉重开都还在
+# 为什么不用 cookie：实测 Streamlit Cloud 的 st.context.cookies 读不到浏览器 cookie（返回空），
+# 写在网址参数里是唯一能跨刷新生效的办法。它只跟着这个网址走，换台电脑打开新网址就得重填。
+# 代价：网址里会带着 key，别把地址栏整条链接发给别人，也别在带地址栏的截图里露出来。
+
+
+def _qp_get(name: str) -> dict:
+    raw = st.query_params.get(name)
+    if isinstance(raw, list):
+        raw = raw[0] if raw else ""
+    raw = (raw or "").strip()
+    if not raw:
+        return {}
+    try:
+        out = json.loads(raw)
+        return out if isinstance(out, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _qp_set(name: str, payload: dict | None) -> None:
+    if payload is None:
+        try:
+            st.query_params.pop(name, None)
+        except Exception:  # noqa: BLE001
+            pass
+    else:
+        st.query_params[name] = json.dumps(payload, ensure_ascii=False)
+
+
+# ---------------- 访客自己的 key：本站不代付模型费用，谁要用谁填
+st.session_state.setdefault("my_base", "https://api.deepseek.com")
+st.session_state.setdefault("my_model", "deepseek-chat")
+_ck = _qp_get("k1")
+if _ck.get("k") and not st.session_state.get("my_key"):
+    st.session_state["my_key"] = _ck["k"]
+    st.session_state["my_base"] = _ck.get("b") or st.session_state["my_base"]
+    st.session_state["my_model"] = _ck.get("m") or st.session_state["my_model"]
+    st.session_state["key_restored"] = True
+with st.sidebar.expander("① 填你自己的大模型 Key（必填，否则不能用）", expanded=True):
+    st.caption("这个网站不提供免费模型额度。抽文献、翻译、问图谱，都用你自己选的模型、"
+               "花你自己的钱（几分钱级别）。")
+    st.caption("**这台设备只填一次**：勾了下面那个「记住」，key 就写进你这个页面的网址里，"
+               "刷新、关掉重开都还在；换电脑、换浏览器打开就得重填。"
+               "代价是网址里会带 key——别把地址栏整条链接发给别人，截图别露出地址栏。公用电脑别勾。")
+    if "my_preset_box" not in st.session_state:
+        st.session_state["my_preset_box"] = _preset_for(
+            st.session_state.get("my_base", ""), st.session_state.get("my_model", ""))
+    _mp = st.selectbox("用哪个模型（地址和模型名已帮你填好）", _PRESET_NAMES, key="my_preset_box")
+    if MODEL_PRESETS[_mp][0] and _mp != st.session_state.get("my_preset_applied"):
+        st.session_state["my_base"] = MODEL_PRESETS[_mp][0]
+        st.session_state["my_model"] = MODEL_PRESETS[_mp][1]
+        st.session_state["my_preset_applied"] = _mp
+    st.text_input("API Key（只需要填这一项）", type="password", key="my_key")
+    with st.expander("高级：接口地址和模型名（一般不用动）"):
+        st.text_input("接口地址", key="my_base")
+        st.text_input("模型名", key="my_model",
+                      help="豆包方舟填模型 ID（如 doubao-seed-2-1-lite-260915）；DeepSeek 填 deepseek-chat。")
+        st.caption(f"现在实际在用：{st.session_state.get('my_base','')} ｜ "
+                   f"{st.session_state.get('my_model','')}")
+    st.checkbox("在这台设备上记住（刷新不用重填）", value=True, key="remember_key")
+    kc1, kc2 = st.columns(2)
+    if kc1.button("用这个 key", use_container_width=True, type="primary"):
+        llm_mod.set_runtime(st.session_state.get("my_key", ""),
+                            st.session_state.get("my_base", ""),
+                            st.session_state.get("my_model", ""))
+        if st.session_state.get("remember_key"):
+            _qp_set("k1", {"k": st.session_state.get("my_key", ""),
+                           "b": st.session_state.get("my_base", ""),
+                           "m": st.session_state.get("my_model", "")})
+        else:
+            _qp_set("k1", None)
+        st.rerun()
+    if kc2.button("清空", use_container_width=True):
+        st.session_state["my_key"] = ""
+        st.session_state["key_restored"] = False
+        llm_mod.set_runtime("", "", "")
+        _qp_set("k1", None)
+        st.rerun()
+    if st.session_state.get("key_restored") and st.session_state.get("my_key"):
+        st.caption("（这台设备上次填过的 key 已自动填好，可以直接用。）")
+
+if st.session_state.get("my_key"):
+    llm_mod.set_runtime(st.session_state.get("my_key", ""),
+                        st.session_state.get("my_base", ""),
+                        st.session_state.get("my_model", ""))
+
+# ---------------- 第二个模型：可选，只用来交叉验证“你到底抽得准不准”
+st.session_state.setdefault("cr_base", "https://ark.cn-beijing.volces.com/api/v3")
+st.session_state.setdefault("cr_model", "doubao-seed-2-1-lite-260915")
+_ck2 = _qp_get("k2")
+if _ck2.get("k") and not st.session_state.get("cr_key"):
+    st.session_state["cr_key"] = _ck2["k"]
+    st.session_state["cr_base"] = _ck2.get("b") or st.session_state["cr_base"]
+    st.session_state["cr_model"] = _ck2.get("m") or st.session_state["cr_model"]
+with st.sidebar.expander("② 第二个模型（可选，用来交叉验证）", expanded=False):
+    st.caption("换一个模型独立把原文再抽一遍，两个都抽到的才叫稳。"
+               "**这个功能强弱取决于第二个模型本身**：换个更强的模型，分歧指出的地方更有参考价值；"
+               "换同一个模型等于自己跟自己比，说明力很弱。不填也能用全站，只是交叉验证按钮会灰着。")
+    if "cr_preset_box" not in st.session_state:
+        st.session_state["cr_preset_box"] = _preset_for(
+            st.session_state.get("cr_base", ""), st.session_state.get("cr_model", ""))
+    _cp = st.selectbox("用哪个模型（地址和模型名已帮你填好）", _PRESET_NAMES,
+                       key="cr_preset_box")
+    if MODEL_PRESETS[_cp][0] and _cp != st.session_state.get("cr_preset_applied"):
+        st.session_state["cr_base"] = MODEL_PRESETS[_cp][0]
+        st.session_state["cr_model"] = MODEL_PRESETS[_cp][1]
+        st.session_state["cr_preset_applied"] = _cp
+    st.text_input("第二个模型的 Key（只需要填这一项）", type="password", key="cr_key")
+    with st.expander("高级：接口地址和模型名（一般不用动）"):
+        st.text_input("接口地址", key="cr_base")
+        st.text_input("模型名", key="cr_model",
+                      help="豆包方舟填模型 ID（如 doubao-seed-2-1-lite-260915）；OpenAI 填 gpt-4o-mini 这类名字。")
+        st.caption(f"现在实际在用：{st.session_state.get('cr_base','')} ｜ "
+                   f"{st.session_state.get('cr_model','')}")
+    st.checkbox("在这台设备上记住这个 key", value=True, key="remember_key2")
+    if st.button("用这个第二个模型", use_container_width=True):
+        llm_mod.set_cross(st.session_state.get("cr_key", ""),
+                          st.session_state.get("cr_base", ""),
+                          st.session_state.get("cr_model", ""))
+        if st.session_state.get("remember_key2"):
+            _qp_set("k2", {"k": st.session_state.get("cr_key", ""),
+                           "b": st.session_state.get("cr_base", ""),
+                           "m": st.session_state.get("cr_model", "")})
+        else:
+            _qp_set("k2", None)
+        st.rerun()
+
+if st.session_state.get("cr_key"):
+    llm_mod.set_cross(st.session_state.get("cr_key", ""),
+                      st.session_state.get("cr_base", ""),
+                      st.session_state.get("cr_model", ""))
+client = llm_mod.get_llm()
+
+# 能不能花钱调模型：填了自己的 key 才行（站长那把不会被白用）
+MODEL_OK = (not config.REQUIRE_OWN_KEY) or llm_mod.runtime_active()
+CROSS_OK = llm_mod.cross_active()
+if not MODEL_OK:
+    st.sidebar.error("还没填自己的 API Key：抽取、翻译、问答都用不了，只能看已有数据。")
+else:
+    st.sidebar.success("已用你自己的 key，花费算你的（几分钱一次）。")
+
+
+def flush_store() -> None:
+    """重要操作结束后立刻把整库回存云端，别等 3 秒节流，防止重启回滚。"""
+    if hasattr(store, "flush_now"):
+        ok, msg = store.flush_now()
+        if not ok:
+            st.warning(f"云端快照回存失败：{msg}")
+
+
+def zh_text(text: str) -> str:
+    """英文自动中文：返回这句英文的中文，没翻过就先记下，页面末尾统一翻一次。
+    关掉侧栏那个勾就一律返回空字符串，一个字都不花钱。"""
+    t = " ".join((text or "").split())
+    if not t or not st.session_state.get("zh_auto", True):
+        return ""
+    cache = st.session_state.setdefault("zh_done", {})
+    if t in cache:
+        return cache[t]
+    if t in st.session_state.setdefault("zh_fail", set()):
+        return ""
+    todo = st.session_state.setdefault("zh_todo", [])
+    if t not in todo and len(todo) < 60:
+        todo.append(t)
+    return ""
+
+
+def zh_flush() -> None:
+    """页面画完后，把这一页遇到但还没翻的英文一次性翻掉（一次模型调用），然后重画。"""
+    if not MODEL_OK:
+        st.session_state["zh_todo"] = []
+        return
+    todo = st.session_state.get("zh_todo") or []
+    if not todo or not st.session_state.get("zh_auto", True):
+        st.session_state["zh_todo"] = []
+        return
+    batch = todo[:60]
+    st.session_state["zh_todo"] = []
+    with st.spinner(f"正在把这一页的 {len(batch)} 句英文翻成中文（一次调用，翻过就记住）……"):
+        got, err = search.translate_lines_dbg(batch)
+    if err:
+        for t in batch:
+            st.session_state.setdefault("zh_fail", set()).add(t)
+        st.caption("这几句这次没翻成：" + err)
+        return
+    cache = st.session_state.setdefault("zh_done", {})
+    for i, t in enumerate(batch):
+        if got.get(i):
+            cache[t] = got[i]
+        else:
+            st.session_state.setdefault("zh_fail", set()).add(t)
+    st.session_state["zh_done"] = cache
+    st.rerun()
+
+def level_help() -> None:
+    """三档证据到底怎么判出来的，做成一按就展开的说明，页面里到处可以引用。"""
+    with st.expander("「很稳 / 含糊 / 废」这三档到底按什么判的？（点开看，判完机器会自动写理由）"):
+        st.markdown(
+            "机器给每一句证据打一个分，满分 1.00，然后按分数线切三档：\n"
+            "- **0.75 以上 → 很稳**：原话能在原文里逐字找到、关系是明说的、"
+            "而且不是从“方法”“讨论”“结论”这种不该下结论的地方抽出来的；\n"
+            "- **0.50 ~ 0.74 → 含糊**：上面几条有哪一条被扣了分，话没说死，得人来判断；\n"
+            "- **0.50 以下 → 废**：扣得太多；或者复读一遍原文发现“这句话根本不支持这个结论”，"
+            "直接判 0 分；或者原话在原文里**根本搜不到**，这种不给分、直接作废（常见于模型自己编句子）。")
+        st.markdown(
+            "**具体怎么扣分（一分一分扣在哪儿）**\n"
+            "- 引文里出现 `may / might / likely / suggest / possibly / 可能 / 或许 / 推测 / 倾向于` "
+            "这类没把话说死的词：**扣 0.25**；\n"
+            "- 从**摘要**抽的：扣 0.05；从**讨论**章节抽的：扣 0.15；"
+            "从**结论**章节抽的：扣 0.20；从**方法**章节抽的：扣 0.30"
+            "（方法里写的是“我们怎么做”，本来就不该拿来当结论）；\n"
+            "- 再让模型自己复读一遍原句，问“这句话真的能推出这个结论吗”："
+            "答“推不出、相反” → **直接 0 分**；答“不确定” → 只给 0.55；答“能推出” → 给 1.00；\n"
+            "- 最后**取两个分数里小的那个**，避免规则宽松、模型宽松时互相放水。")
+        st.markdown(
+            "**举个算得出来的例子**\n"
+            "- `gibbon protection curbs poaching`（正文、动词 curbs 很明确、模型判能推出）"
+            "→ 1.00 → 很稳；\n"
+            "- `canopy cover may promote...` 且出自结论章 → 1.00 − 0.25 − 0.20 = 0.55 → 含糊；\n"
+            "- 方法章里带 `may` 的一句 → 1.00 − 0.25 − 0.30 = 0.45 → 废。")
+        st.caption("每条证据下面那行「为什么是这个状态」写的就是它被卡在哪一条，"
+                   "比如“引文无法在原文定位”“主语类型不在本体里”。")
+
+st.sidebar.title("生境修复智能体")
+st.sidebar.checkbox("英文自动翻成中文（整站生效；翻过的记住，一页最多一次调用）",
+                    value=True, key="zh_auto")
+page = st.sidebar.radio("功能", ["文献管理", "图谱审核", "知识图谱", "问图谱", "决策报告", "一键体检"])
+st.sidebar.caption(f"存储后端：{store.backend}　抽取模式：{client.mode}")
+st.sidebar.caption(ontology.describe())
+st.sidebar.caption(config.describe())
+if IS_CLOUD and not (config.IS_REMOTE_GRAPH or config.PERSIST_ON):
+    st.sidebar.warning("数据不持久：云端现在用临时文件库，重启即清空。长期使用请配云端数据库（见 README）。")
+if st.session_state.get("persist_msg"):
+    st.sidebar.caption(f"快照：{st.session_state['persist_msg']}")
+if st.session_state.get("db_error"):
+    st.sidebar.error(f"持久库连接失败，已退回临时库：{st.session_state['db_error'][:120]}")
+
+stats = store.stats()
+st.sidebar.markdown(
+    f"文献 {stats['literature']}（可用 {stats['literature_verified']}）  \n"
+    f"证据 {stats['claim']}（其中很稳 {stats['claim_L1']}）  \n"
+    f"待确认 {stats['claim_pending']}　说法矛盾 {stats['claim_conflict']}  \n"
+    f"实体 {stats['entity']}　关系 {stats['edge']}"
+)
+
+_usage = llm_mod.get_usage()
+with st.sidebar.expander("哪些操作花钱？（只有调模型才花钱）"):
+    st.markdown(
+        "**会调 DeepSeek 的操作**\n\n"
+        "- 开始流水线：每段正文 1 次抽取 + 每条关系 1 次事实核查，文献越多越贵\n"
+        "- 问图谱（知识图谱问答）：每问一句 1 次\n"
+        "- 决策报告 → 识别这段话里的数字：1 次\n"
+        "- 生成决策报告：每条候选措施 1 次适宜性判断 + 1 次事实核查\n\n"
+        "**不花钱的操作**\n\n"
+        "- 检索文献、真伪校验（OpenAlex / Crossref 免费接口）\n"
+        "- 上传文献、确认、作废、改值、重判说法矛盾、重建关系边\n"
+        "- 下载报告、判据自检用例、抽取质量评测（只比对已有数据）")
+    st.caption(f"自应用启动以来：调用 {_usage['calls']} 次，"
+               f"输入 {_usage['prompt_tokens']} + 输出 {_usage['completion_tokens']} token。"
+               "应用重启后清零。")
+
+
+# ================================================================== 第一页
+if page == "文献管理":
+    st.header("文献入库与校验")
+    st.caption("这个环节解决两件事：文献是不是真的存在，以及它进来之后能不能被切块追溯。")
+
+    if st.session_state.get("seed_error"):
+        st.warning(f"启动时自动灌演示数据失败：{st.session_state['seed_error']}")
+    if store.stats()["literature"] == 0:
+        st.info("库里还是空的。可以先灌一份内置演示数据，把整条流程走通，再换成真实文献。")
+        if st.button("灌入演示数据（1 篇合成文本 + 3 个斑块监测记录）", type="primary"):
+            with st.spinner("正在解析、抽三元组、建边……"):
+                seed_demo(store)
+            st.session_state.pop("seed_error", None)
+            st.rerun()
+
+    st.subheader("一、检索文献")
+    st.markdown("**这个功能能搜到哪些地方（先看这五行，就这么多）**")
+    st.markdown(
+        "- **英文期刊（已接通 4 个）** → OpenAlex（学术目录，约三亿条，微软学术关停后接手的那个）、"
+        "Europe PMC（欧洲生命科学库，长臂猿这类论文多）、Semantic Scholar（艾伦研究所，带一句机器摘要）、"
+        "Crossref（只管核对论文编号真不真）。\n"
+        "- **免费全文检测（已接通）** → Unpaywall。拿编号去问“这篇有没有合法的免费版”，"
+        "有就直接给你下载链接，标🟢。\n"
+        "- **中文免费期刊（已接通）** → DOAJ（doaj.org，只收完全免费的刊，含《野生动物学报》），"
+        "点开就能下 PDF。\n"
+        "- **中文付费库与两大索引（只有入口，没有接口）** → 知网、万方、维普、百度学术、"
+        "Web of Science、Scopus。系统进不去，只能把搜索页替你拼好，按钮在下面，要学校账号或校园网。\n"
+        "- **你手里的 PDF** → 拖到「二、上传我自己的 PDF」，一次全入库，再跑流水线变证据。")
+
+    q = st.text_input("检索主题（中文、英文都能填）",
+                      value="Hainan gibbon habitat restoration", key="search_q")
+    import urllib.parse as _up
+    kw = _up.quote((q or "").strip())
+    st.caption("需要学校权限的入口——改上面的关键词，按钮会跟着变（WoS 和 Scopus 只能进首页后自己再粘关键词）")
+    b1, b2, b3, b4 = st.columns(4)
+    b1.link_button("百度学术", f"https://xueshu.baidu.com/s?wd={kw}", use_container_width=True)
+    b2.link_button("中国知网", f"https://kns.cnki.net/kns8s/defaultresult/index?kw={kw}",
+                   use_container_width=True)
+    b3.link_button("万方", f"https://s.wanfangdata.com.cn/paper?q={kw}", use_container_width=True)
+    b4.link_button("维普", f"https://qikan.cqvip.com/Qikan/Search/Index?key={kw}",
+                   use_container_width=True)
+    b5, b6, _, _ = st.columns(4)
+    b5.link_button("Web of Science", "https://www.webofscience.com/wos/woscc/basic-search",
+                   use_container_width=True)
+    b6.link_button("Scopus", "https://www.scopus.com/search/form.uri?display=basic",
+                   use_container_width=True)
+
+    with st.form("auto_search"):
+        mode = st.radio("我要", ["给我链接清单（我自己下 PDF）", "直接入库（系统能下的自动下）"],
+                        horizontal=True)
+        lim = st.slider("要几条", 2, 10, 5)
+        with st.expander("高级选项（不勾也行）"):
+            fy = st.number_input("起始年份（0 不限）", 0, 2100, 0, step=1)
+            oj = st.checkbox("只取正式期刊论文（排除预印本、会议摘要、学位论文）", value=True)
+            sc = st.checkbox("按被引次数从高到低取（先要学界认可度高的）", value=False)
+            zh_t = st.checkbox("把英文题目翻成中文（约一次模型调用，一两分钱）", value=True)
+            dl = st.checkbox("入库时尝试下载开放获取全文", value=True)
+        cA, cB = st.columns([1, 1])
+        go = cA.form_submit_button("开始", type="primary", use_container_width=True)
+        nxt = cB.form_submit_button("换一批（同关键词往后翻）", use_container_width=True)
+
+    if q != st.session_state.get("link_q"):
+        st.session_state["link_q"] = q
+        st.session_state["link_pg"] = 1
+    if go:
+        st.session_state["link_pg"] = 1
+    if nxt:
+        st.session_state["link_pg"] = st.session_state.get("link_pg", 1) + 1
+    pg = max(1, int(st.session_state.get("link_pg", 1)))
+
+    if (go or nxt) and mode.startswith("给我链接"):
+        with st.spinner(f"正在问三个英文库（第 {pg} 批）……"):
+            oa = search.search_works(q, limit=lim, from_year=int(fy) or None,
+                                     only_journal=oj, sort_by_cited=sc,
+                                     per_page=max(lim, 10), page=pg)
+            for it in oa:
+                it.setdefault("source", "OpenAlex")
+            try:
+                ep = search.search_europepmc(q, limit=lim)
+            except Exception:  # noqa: BLE001
+                ep = []
+            try:
+                s2 = search.search_semantic(q, limit=lim, offset=(pg - 1) * lim)
+            except Exception:  # noqa: BLE001
+                s2 = []
+
+        merged: list[dict] = []
+        seen: set[str] = set()
+        for it in oa + ep + s2:
+            key = ((it.get("doi") or "").lower().strip()
+                   or (it.get("title") or "").lower().strip()[:80])
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            merged.append(it)
+        merged = merged[:max(lim, 10)]
+
+        # 对没有免费版本的那几条，去 Unpaywall 问一句「到底有没有合法免费版」
+        checked = 0
+        for it in merged:
+            if it.get("is_oa") or checked >= 8:
+                continue
+            doi = (it.get("doi") or "").strip()
+            if not doi:
+                continue
+            checked += 1
+            try:
+                u = search.unpaywall(doi)
+            except Exception:  # noqa: BLE001
+                u = {}
+            if u.get("is_oa"):
+                it["is_oa"] = True
+                it["pdf_url"] = u.get("pdf") or ""
+                it["oa_host"] = u.get("host") or ""
+                it["source"] = (it.get("source") or "") + " + Unpaywall"
+
+        # 查一遍库里有没有：有了就标出来，别让你重复下载
+        for it in merged:
+            doi = (it.get("doi") or "").strip()
+            title = (it.get("title") or "").strip()
+            hit = None
+            try:
+                hit = (store.find_literature(doi=doi, title=title)
+                       or (store.find_literature_fuzzy(title) if title else None))
+            except Exception:  # noqa: BLE001
+                hit = None
+            it["in_lib"] = bool(hit)
+            it["doc_id"] = (hit or {}).get("doc_id", "")
+
+        zh_map = {}
+        if merged and zh_t:
+            with st.spinner("正在把题目翻成中文……"):
+                try:
+                    zh_map = search.translate_titles([it["title"] for it in merged])
+                except Exception:  # noqa: BLE001
+                    zh_map = {}
+
+        counts = {}
+        for it in merged:
+            counts[it.get("source", "?")] = counts.get(it.get("source", "?") or "?", 0) + 1
+        src_line = "、".join(f"{k} {v} 条" for k, v in counts.items())
+        # 库里已有的直接不显示：省得你一条条看过去，结果里只留“还没有的”
+        n_in_lib = sum(1 for it in merged if it.get("in_lib"))
+        shown = [it for it in merged if not it.get("in_lib")]
+        if not merged:
+            st.info("这个主题一条都没搜到。换个词，或把起始年份调早。")
+        else:
+            st.markdown(f"**英文期刊 {len(shown)} 篇（第 {pg} 批）**（{src_line}）")
+            if n_in_lib:
+                st.caption(f"另有 **{n_in_lib} 篇你库里已经有了，已自动隐藏不显示**（要看就去「四、文献列表」）。")
+            st.caption("同一个关键词，第 1 批每回都一样——这是库按相关性排好的固定顺序，不是出错。"
+                       "想要新的：点上面的「换一批」往后翻，或者换关键词。翻到底了会只剩几条甚至空。")
+            st.caption("🟢 免费全文，点开就能下　🟡 有正文但出版社要钱，需学校账号或校园网　"
+                       "🔴 只有题录，没正文")
+            if not shown:
+                st.info("这批里每一条你库里都已经有了，所以一条都没显示。点「换一批」往后翻。")
+            for i, it in enumerate(shown):
+                st.checkbox("勾选这条，用于下面批量抓全文", key=f"pick_{q}_{pg}_{i}",
+                            label_visibility="collapsed")
+                doi = (it.get("doi") or "").strip()
+                en = (it.get("title") or "").strip()
+                zh = (zh_map.get(i) or "").strip()
+                head = zh or en[:95]
+                mark = "📚 " if it.get("in_lib") else ""
+                if doi:
+                    st.markdown(f"{i+1}. {mark}[{head}](https://doi.org/{doi})")
+                elif it.get("url"):
+                    st.markdown(f"{i+1}. {mark}[{head}]({it['url']})")
+                else:
+                    st.markdown(f"{i+1}. {mark}{head}")
+                if zh:
+                    st.caption(f"　英文原标题：{en[:120]}")
+                bits = [f"{it.get('year') or '年份未知'} 年"]
+                if it.get("journal"):
+                    bits.append(str(it["journal"]))
+                if it.get("publisher") and it["publisher"] not in ("Europe PMC", "Semantic Scholar"):
+                    bits.append(str(it["publisher"]))
+                bits.append(f"来源 {it.get('source') or 'OpenAlex'}")
+                if it.get("cited_by"):
+                    bits.append(f"被引 {it['cited_by']} 次")
+                bits.append(f"编号 {doi or '无'}")
+                st.caption("　" + "　·　".join(bits))
+                if it.get("is_oa") and it.get("pdf_url"):
+                    st.caption("　🟢 免费全文：点这里的直链就能下 "
+                               f"[下载 PDF]({it['pdf_url']})")
+                elif it.get("is_oa"):
+                    st.caption("　🟢 开放获取：点题目进页面，里面有 PDF 下载按钮")
+                elif doi:
+                    st.caption("　🟡 有正文，但出版社要钱：点题目进出版社，用学校账号或校园网下")
+                else:
+                    st.caption("　🔴 只有题录（题目、年份、期刊），没有正文")
+
+            # 批量只处理你亲手勾中的那几条，一条不勾就什么都不做
+            picks = [it for i, it in enumerate(shown)
+                     if st.session_state.get(f"pick_{q}_{pg}_{i}")]
+            st.divider()
+            st.markdown(f"**批量抓全文**：当前勾选 **{len(picks)}** 条"
+                        "（只动你勾的，没勾的一条都不碰）")
+            if not picks:
+                st.caption("勾中上面某几条前面的小方框，这里就会出现按钮。抓的是「开放获取」的免费版本，"
+                           "要权限的抓不到，会列出来让你用校园网补。")
+            elif st.button(f"把勾选的 {len(picks)} 条抓全文并入库"):
+                ok_list, miss = [], []
+                prog = st.progress(0.0, text="正在逐条抓……")
+                for k, it in enumerate(picks):
+                    prog.progress(k / max(len(picks), 1),
+                                  text=f"第 {k + 1}/{len(picks)} 条：{(it.get('title') or '')[:40]}")
+                    one_doi = (it.get("doi") or "").strip()
+                    data, used, err = docget.grab_for(one_doi, it.get("pdf_url") or "")
+                    if not data:
+                        miss.append((it.get("title") or one_doi or "（无题）", err))
+                        continue
+                    fname = (one_doi or "noid").replace("/", "_") + \
+                        (".pdf" if data[:4] == b"%PDF" else ".txt")
+                    dst = config.DOC_DIR / fname
+                    dst.write_bytes(data)
+                    title_use = it.get("title") or fname
+                    if data[:4] == b"%PDF":
+                        try:
+                            ident = verify.pdf_identity(
+                                verify.read_document_text(dst), pathlib.Path(fname).stem)
+                            title_use = ident.get("title") or title_use
+                            one_doi = ident.get("doi") or one_doi
+                        except Exception:  # noqa: BLE001
+                            pass
+                    has = None
+                    if one_doi:
+                        try:
+                            has = store.find_literature(doi=one_doi, title=title_use)
+                        except Exception:  # noqa: BLE001
+                            has = None
+                    payload = {
+                        "title": title_use, "doi": one_doi, "year": it.get("year") or 0,
+                        "source": "auto_download", "verify_status": "verified",
+                        "verify_reason": f"批量抓取，来源 {(used or '')[:60]}",
+                        "path": str(dst), "file_hash": verify.file_sha256(dst),
+                    }
+                    if has:
+                        payload["doc_id"] = has["doc_id"]
+                    store.upsert_literature(payload)
+                    ok_list.append(title_use)
+                prog.progress(1.0, text="抓完了")
+                try:
+                    flush_store()
+                except Exception:  # noqa: BLE001
+                    pass
+                st.success(f"抓到并入库 {len(ok_list)} 条，没抓到 {len(miss)} 条。")
+                for t in ok_list:
+                    st.markdown(f"✅ {t[:110]}")
+                for t, e in miss:
+                    st.markdown(f"❌ {t[:85]}　{e}")
+                if miss:
+                    st.caption("没抓到的不建条目、不占库位。要它们就走「打开论文」或「用学校账号下」，"
+                               "下好拖进「二、上传我自己的 PDF」。")
+
+        doaj = search.search_doaj(q, limit=max(lim, 5))
+        st.markdown("**中文期刊 / 免费全文（来源：DOAJ 开放获取期刊目录 doaj.org）**")
+        if doaj:
+            st.caption("DOAJ 只收完全免费的期刊，中文的像《野生动物学报》《兽类学报》这类都在里面，"
+                       "点进去直接能下 PDF，不用学校权限。")
+            for it in doaj:
+                name = (it.get("title") or "").strip()[:95] or "（无标题）"
+                st.markdown(f"- [{name}]({it['url']})")
+                st.caption(f"　{it.get('year') or '年份未知'} 年　{it.get('journal') or '期刊未知'}"
+                           f"　编号 {it.get('doi') or '无'}")
+        else:
+            st.caption("这个主题在 DOAJ 里没有中文免费文章，中文的只能走上面那四个入口自己找。")
+    elif go:
+        with st.spinner("正在检索与校验……"):
+            res = search.harvest(q, lim, dl, int(fy) or None, store=store,
+                                 log=lambda *_: None,
+                                 only_journal=oj, sort_by_cited=sc)
+        st.session_state["last_harvest"] = {"query": q, "stats": res["stats"],
+                                            "items": res["items"]}
+        if hasattr(store, "flush_now"):
+            store.flush_now()         # 本轮入库的文献先写回云端，再刷新页面
+        st.rerun()
+
+    last = st.session_state.get("last_harvest")
+    if last:
+        s, its = last["stats"], last["items"]
+        new_items = [i for i in its if i.get("doc_id")]
+        st.markdown(f"**本轮检索结果**　主题：{last['query']}")
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("翻了几页", s.get("pages", 0))
+        m2.metric("扫过多少条", s.get("scanned", 0))
+        m3.metric("库里已有·跳过", s.get("duplicate", 0))
+        m4.metric("本轮新进库", len(new_items))
+        if not new_items:
+            st.info("**这一轮一条新文献都没检索到。**\n\n"
+                    "这里只显示新进来的，所以空着就代表 OpenAlex 里这个主题能翻到的都已经在库里了。"
+                    "换一个检索词，或者把起始年份调早、把「尝试下载开放获取全文」取消勾选再搜，会捞到另一批。")
+        else:
+            st.success(f"本轮新进库 {len(new_items)} 篇，都已通过真伪校验。")
+            for it in new_items:
+                title = it.get("title_zh") or it["title"]
+                st.markdown(f"✅ **{title}**（{it['year']}）")
+                if it.get("title_zh"):
+                    st.caption(f"　英文原标题：{it['title']}")
+                bits = [it.get("reason") or "", it.get("note") or ""]
+                tail = "　".join(x for x in bits if x)
+                if tail:
+                    st.caption(f"　{tail}")
+
+    st.divider()
+    st.subheader("二、上传我自己的 PDF（可一次拖一堆）")
+    st.caption("学校图书馆有权限的论文，你自己点开下载成 PDF，全选拖进来，一次就能全入库；"
+               "重复的文件自动跳过。入库后到下面「五、运行抽取流水线」跑一遍，证据才进图。")
+    ups = st.file_uploader("支持 PDF / TXT / MD，可多选", type=["pdf", "txt", "md"],
+                           accept_multiple_files=True)
+    if ups:
+        st.caption(f"已选 {len(ups)} 个文件。")
+        if st.button("全部解析并入库", type="primary"):
+            done, duped, failed, patched, fixed = [], [], [], [], []
+            for up in ups:
+                dst = config.DOC_DIR / up.name
+                tmp = dst.with_name(f"{dst.stem}.__upload__{dst.suffix}")
+                try:
+                    # 容器刚重启时目录可能还没建好，先确保存在再写，否则会报“No such file”
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    tmp.write_bytes(up.getbuffer())
+                    result = verify.verify_uploaded_file(tmp)
+                except Exception as e:  # noqa: BLE001
+                    failed.append((up.name, f"读不了：{e}"))
+                    tmp.unlink(missing_ok=True)
+                    continue
+                if result["status"] == "invalid":
+                    tmp.unlink(missing_ok=True)
+                    failed.append((up.name, result["reason"]))
+                    continue
+                # 上传时自己认标题和编号：PDF 正文里有真标题、有 DOI，就别用文件名当标题
+                body_text = result.get("text") or ""
+                ident = verify.pdf_identity(body_text, pathlib.Path(up.name).stem)
+                guess = ident["title"] or verify.guess_title(body_text)
+                real_title, real_doi = ident["title"], ident["doi"]
+                real_year = ident.get("year") or 0
+                real_status, real_reason = ident["status"], ident["reason"]
+                title_use = real_title or pathlib.Path(up.name).stem
+
+                same_file = store.find_literature(file_hash=result.get("file_hash") or "")
+                dup = same_file
+                if not dup and real_doi:
+                    try:
+                        dup = store.find_literature(doi=real_doi, title=title_use)
+                    except Exception:  # noqa: BLE001
+                        dup = None
+                if not dup and title_use:
+                    dup = store.find_literature_fuzzy(title_use)
+                if dup:
+                    has_body = bool((dup.get("path") or "").strip()) and \
+                        pathlib.Path(dup.get("path") or "").exists()
+                    if has_body:
+                        tmp.unlink(missing_ok=True)
+                        # 只有文件名当标题、这次却认出了编号：顺手把名字更正过来
+                        if real_doi and not (dup.get("doi") or "").strip():
+                            store.upsert_literature({
+                                "doc_id": dup["doc_id"],
+                                "title": real_title or dup["title"],
+                                "doi": real_doi,
+                                "year": real_year or dup.get("year") or 0,
+                                "source": dup.get("source") or "user_upload",
+                                "verify_status": "verified",
+                                "verify_reason": real_reason,
+                                "path": dup.get("path") or str(dst),
+                                "file_hash": dup.get("file_hash"),
+                                "title_sim": 100.0,
+                            })
+                            fixed.append((dup["doc_id"], real_title))
+                        else:
+                            duped.append((up.name, dup.get("title_zh") or dup["title"]))
+                        continue
+                    # 库里只有题录、没有正文：这次上传正好把正文补上，不新建一条
+                    tmp.replace(dst)
+                    store.upsert_literature({
+                        "doc_id": dup["doc_id"],
+                        "title": dup.get("title") or title_use,
+                        "doi": dup.get("doi") or real_doi, "year": dup.get("year") or 0,
+                        "source": dup.get("source") or "user_upload",
+                        "verify_status": dup.get("verify_status") or real_status or result["status"],
+                        "verify_reason": (real_reason or result.get("reason")
+                                          or dup.get("verify_reason")),
+                        "path": str(dst), "file_hash": result.get("file_hash"),
+                        "title_sim": dup.get("title_sim") or 0,
+                    })
+                    try:
+                        with store._conn() as _c:
+                            _c.execute("UPDATE literature SET file_hash=? WHERE doc_id=?",
+                                       (result.get("file_hash"), dup["doc_id"]))
+                    except Exception:  # noqa: BLE001
+                        pass
+                    patched.append((up.name, dup.get("title_zh") or dup["title"],
+                                    result.get("char_count")))
+                    continue
+                tmp.replace(dst)
+                doc_id = store.upsert_literature({
+                    "title": title_use,
+                    "doi": real_doi, "year": real_year, "source": "user_upload",
+                    "verify_status": real_status or result["status"],
+                    "verify_reason": real_reason or result["reason"],
+                    "path": str(dst), "file_hash": result.get("file_hash"),
+                })
+                done.append((up.name, doc_id, result.get("char_count"), title_use))
+            if done or patched or fixed:
+                try:
+                    flush_store()
+                except Exception:  # noqa: BLE001
+                    pass
+            st.success(f"新入库 {len(done)} 篇，给已有题录补上正文 {len(patched)} 篇，"
+                       f"已有的跳过 {len(duped)} 篇，失败 {len(failed)} 篇。")
+            for name, doc_id, n, t in done:
+                st.markdown(f"✅ **{t}**　正文 {n} 字符　编号 {doc_id}")
+                st.caption(f"　文件：{name}")
+            for _doc_id, _t in fixed:
+                st.markdown(f"✏️ 已按 PDF 里的论文编号更正标题：**{_t}**")
+            for name, title, n in patched:
+                st.markdown(f"🩹 **{name}**　《{title}》原来只有题录，现在补上正文 {n} 字符")
+            for name, title in duped:
+                st.markdown(f"⏭ **{name}**　库里已有：{title}")
+            for name, why in failed:
+                st.markdown(f"❌ **{name}**　{why}")
+            st.caption("已入库的这才有正文，还没有证据。去下面「五、运行抽取流水线」点一下就抽。")
+
+    st.divider()
+    st.subheader("三、只给论文编号或题目也能登记")
+    with st.form("manual_lit"):
+        title = st.text_input("标题")
+        c1, c2 = st.columns(2)
+        doi = c1.text_input("论文编号（可空）")
+        year = c2.number_input("年份（可空填 0）", min_value=0, max_value=2100, value=0, step=1)
+        submitted = st.form_submit_button("校验并登记")
+    if submitted and title.strip():
+        existed = (store.find_literature(doi=doi, title=title)
+                   or store.find_literature_fuzzy(title))
+        if existed:
+            st.info(f"这篇已经在库里了：{existed.get('title_zh') or existed['title']}"
+                    f"（编号 {existed['doc_id']}，判定 {existed['verify_status']}），不用重复登记。")
+        else:
+            result = verify.verify_literature({"title": title, "doi": doi, "year": int(year)})
+            st.markdown(f"**判定：{result['status']}** — {result.get('reason')}")
+            if result["status"] in ("verified", "suspicious", "network_failed"):
+                store.upsert_literature({
+                    "title": title, "doi": doi, "year": int(year), "source": "auto_search",
+                    "verify_status": result["status"], "verify_reason": result.get("reason"),
+                    "title_sim": result.get("title_sim"),
+                })
+
+    st.divider()
+    st.subheader("四、文献列表")
+    lits = store.list_literature()
+    missing = [l for l in lits if not (l.get("title_zh") or "")]
+    if missing:
+        c1, c2 = st.columns([1, 3])
+        if c1.button(f"补中文名（{len(missing)} 篇）"):
+            titles = [l["title"] for l in missing]
+            got, failed, errs = 0, [], []
+            batch = 8
+            prog = st.progress(0.0, text="正在翻译标题……")
+            for start in range(0, len(titles), batch):
+                chunk = titles[start:start + batch]
+                zh, err = search.translate_titles_dbg(chunk)
+                if err:
+                    errs.append(f"第 {start // batch + 1} 批：{err}")
+                for j, t in enumerate(chunk):
+                    i = start + j
+                    if j in zh:
+                        try:
+                            if hasattr(store, "set_title_zh"):
+                                store.set_title_zh(missing[i]["doc_id"], zh[j])
+                            else:
+                                store.upsert_literature(dict(missing[i], title_zh=zh[j]))
+                            got += 1
+                        except Exception as e:      # noqa: BLE001
+                            errs.append(f"写库失败：{type(e).__name__}: {e}")
+                    else:
+                        failed.append(t)
+                prog.progress(min(1.0, (start + len(chunk)) / max(1, len(titles))),
+                              text=f"已翻 {start + len(chunk)}/{len(titles)} 条")
+                if hasattr(store, "flush_now"):
+                    store.flush_now()    # 每批落一次盘：云端调模型慢，中途断线也不丢已翻的
+            prog.empty()
+            if got:
+                st.success(f"补上 {got} 篇中文名" + (f"，{len(failed)} 篇没翻出来" if failed else ""))
+                if errs:
+                    with st.expander("有报错，点开看"):
+                        for e in errs[:6]:
+                            st.text(e)
+                st.rerun()
+            else:
+                st.error("一条都没翻出来。下面写了原因，对照侧栏「哪些操作花钱？」看调用次数有没有增加。")
+                for e in errs[:6]:
+                    st.code(e)
+                if not errs:
+                    st.caption("没有报错但也没结果，再点一次试试。")
+        c2.caption("这些是早先入库的文献，还没有中文标题。点一下补上，每 8 篇调 1 次模型。")
+    # 一篇一张卡片：能打开论文、能看原文、能删（以前这里只有一行行文字，点不开也删不掉）
+    lit_view.render(store)
+
+    st.divider()
+    st.subheader("五、运行抽取流水线")
+    all_docs = [x for x in store.list_literature()
+                if x["verify_status"] in ("verified", "user_uploaded") and x.get("path")]
+    st.caption(f"有正文、可抽取的文献 {len(all_docs)} 篇（没有正文的只登记题录，不参与抽取）")
+    doc_label, doc_done = {}, {}
+    for x in all_docs:
+        n_claim = len(store.list_claims(doc_id=x["doc_id"]))
+        doc_done[x["doc_id"]] = n_claim
+        mark = f"已抽 {n_claim} 条" if n_claim else "还没抽"
+        doc_label[x["doc_id"]] = f"{x.get('title_zh') or x['title']}｜{mark}"
+    keys = [x["doc_id"] for x in all_docs]
+
+    if "pick_docs" not in st.session_state:
+        st.session_state["pick_docs"] = keys
+    st.session_state["pick_docs"] = [k for k in st.session_state["pick_docs"] if k in keys]
+
+    c1, c2, c3 = st.columns(3)
+    if c1.button("全选", use_container_width=True):
+        st.session_state["pick_docs"] = keys
+        st.rerun()
+    if c2.button("只选还没抽过的", use_container_width=True):
+        st.session_state["pick_docs"] = [k for k in keys if not doc_done[k]]
+        st.rerun()
+    if c3.button("全不选", use_container_width=True):
+        st.session_state["pick_docs"] = []
+        st.rerun()
+
+    picked = st.multiselect("这次抽哪几篇（从这里勾，只抽勾中的，其余不碰）",
+                            keys, format_func=lambda k: doc_label.get(k, k),
+                            key="pick_docs")
+    st.caption(f"已勾 {len(picked)} 篇。勾中的、还没抽过的才会真的调模型；"
+               "已抽过的默认跳过（要重抽就勾下面那个强制）。")
+    force = st.checkbox("连抽过的也重新抽一遍（会再花模型的钱；已经打的分数不变）",
+                        value=False)
+    if not MODEL_OK:
+        st.warning("抽取要用你自己的 API Key（左侧展开框里填）。没填就点不动，免得花站长的钱。")
+    if st.button("开始流水线（一条龙跑到底，不用再点别的）", type="primary",
+                 disabled=(not picked) or (not MODEL_OK)):
+        # 重活丢到后台线程，页面保持可点，这样才能随时按“立即停止”
+        st.session_state["pipe_job"] = {
+            "lines": [],
+            "t0": time.time(),
+            "done": 0,
+            "n_stage": len(pipeline.STAGE_ZH),
+            "docs": list(picked),
+            "force": force,
+            "store": store,
+            "client": client,
+            "stop": threading.Event(),
+            "finished": False,
+            "cancelled": False,
+            "error": None,
+            "run_id": None,
+            "n_edges": 0,
+            "started": False,
+            "out": [],
+        }
+        st.rerun()
+
+    job = st.session_state.get("pipe_job")
+    if job:
+        _pipe_live()
+
+    st.divider()
+    st.subheader("六、看看这篇抽到了什么（不对的直接删）")
+    lit_all = store.list_literature()
+    with_claims = [(x, len(store.list_claims(doc_id=x["doc_id"]))) for x in lit_all]
+    with_claims = [(x, n) for x, n in with_claims if n]
+    if not with_claims:
+        st.caption("库里还没有抽出来的证据。先在上面跑一次流水线。")
+    else:
+        dlabel = {x["doc_id"]: f"{x.get('title_zh') or x['title']}｜证据 {n} 条"
+                  for x, n in with_claims}
+        pick_doc = st.selectbox("选一篇，看它到底抽出了什么", [x["doc_id"] for x, _ in with_claims],
+                                format_func=lambda k: dlabel.get(k, k))
+        cl = store.list_claims(doc_id=pick_doc)
+        ST_ZH = {"pending": "待确认", "conflict": "说法打架",
+                 "expert_approved": "已确认", "expert_rejected": "已作废"}
+
+        mode = st.radio("英文文献和依据原文怎么显示",
+                        ["英文原文（不翻译，不花钱）", "中英对照", "只看中文翻译"],
+                        horizontal=True)
+        zh_cache = st.session_state.setdefault("quote_zh", {})
+        if mode != "英文原文（不翻译，不花钱）":
+            missing = [c for c in cl if (c["claim_id"], c.get("quote") or "") not in zh_cache]
+            if missing:
+                if not MODEL_OK:
+                    st.caption("想翻成中文：先在左侧填自己的 API Key（翻译要花你自己的钱）。")
+                elif st.button(f"把这篇的原文句子翻成中文（{len(missing)} 句，一次模型调用）"):
+                    with st.spinner("正在翻译……"):
+                        got, err = search.translate_lines_dbg(
+                            [c.get("quote") or "" for c in missing])
+                    if err:
+                        st.warning(f"没翻成：{err}")
+                    else:
+                        for j, c in enumerate(missing):
+                            zh_cache[(c["claim_id"], c.get("quote") or "")] = got.get(j, "")
+                        st.session_state["quote_zh"] = zh_cache
+                        st.rerun()
+                st.caption("翻过的会记住，换页面回来不用再翻，也不会重复花钱。")
+
+        def _rel(c: dict) -> str:
+            """关系在界面上一律给中文：DISTRIBUTED_IN 就写“分布于”。"""
+            return ontology.REL_LABEL.get(c["rel"], c["rel"])
+
+        _SEC_ZH_APP = {"abstract": "摘要", "introduction": "引言", "intro": "引言",
+                       "methods": "方法", "method": "方法", "results": "结果",
+                       "discussion": "讨论", "conclusion": "结论", "body": "正文"}
+
+        def _sec(c: dict) -> str:
+            s = (c.get("section") or "body").strip()
+            return _SEC_ZH_APP.get(s.lower(), s)
+
+        def _lv(c: dict) -> str:
+            lv = c.get("evidence_level") or "-"
+            return {"L1": "很稳", "L2": "含糊",
+                    "reject": "废"}.get(lv, lv)
+
+        def _q(c: dict, n: int = 80) -> str:
+            en = (c.get("quote") or "").replace("\n", " ")
+            zh = zh_cache.get((c["claim_id"], c.get("quote") or ""), "")
+            if mode == "只看中文翻译":
+                return (zh or "（这句还没翻）")[:n]
+            if mode == "中英对照":
+                return (f"{en[:n]}　／　{zh[:n]}" if zh else en[:n])
+            return en[:n]
+
+        def _cl_label(c: dict) -> str:
+            q = (c.get("quote") or "").replace("\n", " ")
+            q = q if len(q) <= 36 else q[:36] + "…"
+            return (f"{ST_ZH.get(c['review_status'], c['review_status'])}"
+                    f"｜{_lv(c)} {float(c.get('confidence') or 0):.2f}"
+                    f"｜{c['s_name']} —{_rel(c)}→ {c['o_name']}｜“{_q(c, 36)}”")
+
+        def _why(c: dict) -> str:
+            """这条为什么待确认 / 为什么作废，直接说人话。"""
+            stt = c.get("review_status")
+            why = (c.get("reject_reason") or "").strip()
+            lv = c.get("evidence_level")
+            if stt == "expert_approved":
+                return why or "已确认：原话一字不差，已经画成图谱里的关系"
+            if stt == "expert_rejected":
+                if why:
+                    return why
+                return "作废：原文里找不着这句话，或者它根本没把关系说清楚"
+            if stt == "conflict":
+                return why or "说法打架：同一件事，两篇文章说的是两个结果，等你裁决"
+            if why:
+                return why
+            if lv == "L2":
+                return "待确认：原话能找到，但说得含糊，机器不敢替你定"
+            return "待确认：机器抽出来的，还没人看过"
+
+        cnt = {}
+        for c in cl:
+            cnt[ST_ZH.get(c["review_status"], c["review_status"])] = \
+                cnt.get(ST_ZH.get(c["review_status"], c["review_status"]), 0) + 1
+        st.caption("这篇一共 " + str(len(cl)) + " 条证据：" +
+                   "、".join(f"{k} {v} 条" for k, v in cnt.items()))
+        st.caption("「靠不靠得住」就三档：**很稳**＝原话一字不差、关系明说；"
+                   "**含糊**＝原话在，但说得绕，要人判断；"
+                   "**废**＝原话搜不到或主宾乱，直接删。")
+        level_help()
+        st.dataframe(
+            [{"序号": i, "状态": ST_ZH.get(c["review_status"], c["review_status"]),
+              "靠不靠得住": _lv(c),
+              "机器把握": round(float(c.get("confidence") or 0), 2),
+              "主语": c["s_name"], "关系": _rel(c), "宾语": c["o_name"],
+              "页": c.get("page") or "-", "章节": _sec(c),
+              "为什么是这个状态": _why(c),
+              "依据句（截短版，完整原文见下方“原文对照”）": _q(c, 90)}
+             for i, c in enumerate(cl, 1)],
+            use_container_width=True, hide_index=True, height=min(420, 60 + 35 * len(cl)),
+        )
+
+        # ---------------- 把每条证据放回它所在的那段原文 ----------------
+        chunks = {}
+        try:
+            chunks = {x["chunk_id"]: x for x in (store.list_chunks(pick_doc) or [])}
+        except Exception:
+            chunks = {}
+        n_chunks = len(chunks)
+
+        def _nws(x: str) -> str:
+            """PDF 抽出来的文字换行乱七八糟，先压成一行再比对。"""
+            return " ".join((x or "").split())
+
+        def _find_span(body: str, q: str) -> tuple[int, int]:
+            """在原文里定位依据句。先逐字找，找不到再用开头 60 字模糊找一次
+            （模型抄原句时常改一两个标点/单复数）。返回（起点, 长度），长度 0 = 没找到。"""
+            if not body or not q:
+                return -1, 0
+            i = body.find(q)
+            if i >= 0:
+                return i, len(q)
+            i = body.lower().find(q.lower())
+            if i >= 0:
+                return i, len(q)
+            probe = q[:60]
+            if len(probe) >= 20:
+                k = body.lower().find(probe.lower())
+                if k >= 0:
+                    return k, min(len(q), len(body) - k)
+            return -1, 0
+
+        def _render(c: dict, whole: bool) -> tuple[str, tuple[str, str, str, bool]]:
+            """把这条证据放回原文，返回（HTML, （前文, 依据句, 后文, 是否找到））。
+            模型给的依据句常常只有几个字（比如一个地名 Changjiang），
+            所以它所在的整句用淡蓝底框出来，那几个字再用黄底加粗压上去。"""
+            def e(x: str) -> str:
+                return (x or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+            body = _nws((chunks.get(c.get("chunk_id") or "") or {}).get("text"))
+            q = _nws(c.get("quote"))
+            i, ln = _find_span(body, q)
+            if i < 0:
+                head = body[:2500] if whole else body[:800]
+                tail = "…" if len(body) > len(head) else ""
+                return (("<div style='line-height:1.9;font-size:15px'>"
+                         + e(head + tail) + "</div>"), (head + tail, "", "", "", "", False))
+            seps = (". ", "? ", "! ", ".” ", "。", "；")
+            s0 = 0
+            for sep in seps:
+                k = body.rfind(sep, max(0, i - 900), i)
+                if k >= 0:
+                    s0 = max(s0, k + len(sep))
+            s1 = len(body)
+            for sep in seps:
+                j = body.find(sep, i + ln, min(len(body), i + ln + 900))
+                if j >= 0:
+                    s1 = min(s1, j + len(sep))
+            if whole:
+                pre, post = body[:s0], body[s1:]
+                pre = ("…" if s0 > 0 else "") + pre
+                post = post + ("…" if s1 < len(body) else "")
+            else:
+                pre = body[max(0, s0 - 320):s0]
+                post = body[s1:s1 + 320]
+                pre = ("…" if s0 > 320 else "") + pre
+                post = post + ("…" if s1 + 320 < len(body) else "")
+            sent = body[s0:s1]
+            a, b = max(0, i - s0), min(len(sent), i - s0 + ln)
+            inner = (e(sent[:a])
+                     + "<mark style='background:#ffe066;color:#111;font-weight:700;"
+                       "padding:1px 3px;border-radius:3px;box-shadow:0 0 0 2px #ffd43b'>"
+                     + e(sent[a:b]) + "</mark>" + e(sent[b:]))
+            html = ("<div style='line-height:2.0;font-size:15px'>" + e(pre)
+                    + "<span style='background:#e7f5ff;border-radius:4px'>" + inner + "</span>"
+                    + e(post) + "</div>")
+            # 五段交给翻译：前文 / 整句里依据句之前 / 依据句 / 整句里依据句之后 / 后文
+            return html, (pre, sent[:a], sent[a:b], sent[b:], post, True)
+
+        def _zh_html(z0: str, z1: str, z2: str, z3: str, z4: str) -> str:
+            """中文版原文，切块与英文完全一致：整句淡蓝底，依据句黄底，不会漏掉句子。"""
+            def e(x: str) -> str:
+                return (x or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+            return ("<div style='line-height:2.0;font-size:15px'>" + e(z0)
+                    + "<span style='background:#e7f5ff;border-radius:4px'>"
+                    + e(z1)
+                    + "<mark style='background:#ffe066;color:#111;font-weight:700;"
+                      "padding:1px 3px;border-radius:3px'>" + e(z2) + "</mark>"
+                    + e(z3)
+                    + "</span>" + e(z4) + "</div>")
+
+        def _mk(x: str) -> str:
+            """原文偶尔带 * _ [ 这些符号，交给 markdown 前先转义，别被吃掉。"""
+            for sym in ("\\", "*", "_", "`", "["):
+                x = x.replace(sym, "\\" + sym)
+            return x
+
+        doc_title = next((x.get("title_zh") or x["title"] for x, _ in with_claims
+                          if x["doc_id"] == pick_doc), pick_doc)
+        lit_now = next((x for x, _ in with_claims if x["doc_id"] == pick_doc), {})
+        st.divider()
+        st.markdown("### 原文对照（黄底加粗那句＝模型选来当依据的原句）")
+        st.caption("上面表格里的“依据”只是截短的一句话，判断对错一定要看这里：整块原文连着上下文，"
+                   "依据句高亮成黄色。觉得对不上就照原话记下来，再到下面删。")
+        how = st.radio("怎么看原文",
+                       ["一条一条看（推荐：只看某一条的上下文）", "这篇的全部证据都铺开"],
+                       horizontal=True, key="para_how")
+        whole = st.checkbox("显示它所在那一整块的全文（不勾＝只显示这句前后几句）", value=True)
+        if how.startswith("一条一条"):
+            kk = st.selectbox("看第几条", list(range(1, len(cl) + 1)),
+                              format_func=lambda i: _cl_label(cl[i - 1]), key="para_pick")
+            show_ids = {cl[kk - 1]["claim_id"]}
+        else:
+            show_ids = {c["claim_id"] for c in cl}
+        if mode != "英文原文（不翻译，不花钱）" and not zh_cache:
+            st.caption("想把依据句一起看中文，先在上面点一下“翻成中文”那个按钮。")
+        for i, c in enumerate(cl, 1):
+            if c["claim_id"] not in show_ids:
+                continue
+            html, (pre, s_head, real, s_tail, post, found) = _render(c, whole)
+            ch_now = chunks.get(c.get("chunk_id") or "") or {}
+            head = (f"**第 {i} 条** · {ST_ZH.get(c['review_status'], c['review_status'])}"
+                    f" · {_lv(c)} · {c['s_name']} —{_rel(c)}→ {c['o_name']}"
+                    f" · 第 {c.get('page') or '-'} 页 · {_sec(c)}")
+            if n_chunks:
+                head += f" · 全文第 {ch_now.get('seq') or '?'} 块（共 {n_chunks} 块）"
+            st.markdown(head)
+            st.caption(f"出处：《{doc_title}》· {_sec(c)} · 第 {c.get('page') or '-'} 页"
+                       f" · 为什么是{ST_ZH.get(c['review_status'], c['review_status'])}：{_why(c)}")
+            if not found:
+                st.warning("⚠ 模型给的那句引文在这篇原文里找不到（这就是它被判作废的原因）。"
+                           "下面是它所在那一块的原文，你自己扫一眼有没有这个说法：")
+                st.markdown(html, unsafe_allow_html=True)
+                st.markdown("它声称的依据句：「" + (c.get("quote") or "") + "」")
+            else:
+                st.markdown(html, unsafe_allow_html=True)
+                zh_sent = zh_cache.get((c["claim_id"], c.get("quote") or ""), "")
+                if not zh_sent:
+                    zh_sent = zh_text(c.get("quote"))
+                if zh_sent:
+                    st.info("依据句中文：" + zh_sent)
+
+                # ---------------- 整段原文的中文（你要看得懂，不能只给英文） ----------------
+                want_zh = st.checkbox("这段原文也给我看中文（翻一次就记住，再看不再花钱）",
+                                      key="pz_" + c["claim_id"])
+                if want_zh:
+                    pz = st.session_state.setdefault("passage_zh", {})
+                    pkey = (c["claim_id"], bool(whole))
+                    if pkey in pz:
+                        z0, z1, z2, z3, z4 = pz[pkey]
+                        st.markdown("**中文**")
+                        st.markdown(_zh_html(z0, z1, z2, z3, z4), unsafe_allow_html=True)
+                    else:
+                        parts = [pre, s_head, real, s_tail, post]
+                        n_chars = sum(len(x) for x in parts)
+                        if not MODEL_OK:
+                            st.caption("想翻成中文：先在左侧填自己的 API Key（翻译要花你自己的钱）。")
+                        elif st.button(f"把这段翻成中文（约 {n_chars} 字符，一次模型调用）",
+                                       key="pzb_" + c["claim_id"]):
+                            with st.spinner("正在翻译，等十几秒……"):
+                                got, err = search.translate_passage_dbg(parts)
+                            if err:
+                                st.error("没翻成：" + err)
+                                st.caption("如果提示被截断，把“显示整块全文”的勾去掉，只翻这一句前后几句再试。")
+                            else:
+                                pz[pkey] = tuple(got.get(k, "") for k in range(5))
+                                st.session_state["passage_zh"] = pz
+                                st.rerun()
+            if how.startswith("一条一条"):
+                doi = (lit_now.get("doi") or "").strip()
+                if doi:
+                    st.link_button("打开这篇原文（DOI 链接）", "https://doi.org/" + doi)
+                g1, g2 = st.columns(2)
+                if g1.button("这条该抽到 → 存进标准答案", key="gok_" + c["claim_id"],
+                             use_container_width=True):
+                    store.add_gold({"doc_id": pick_doc, "s_name": c["s_name"], "rel": c["rel"],
+                                    "o_name": c["o_name"], "gold": 1,
+                                    "note": "人工确认：原文 " + (c.get("quote") or "")[:90]})
+                    flush_store()
+                    st.success("已存进标准答案。以后跑评测，这条抽到了才算对。")
+                if g2.button("这篇不该抽这条 → 存成错例", key="gno_" + c["claim_id"],
+                             use_container_width=True):
+                    store.add_gold({"doc_id": pick_doc, "s_name": c["s_name"], "rel": c["rel"],
+                                    "o_name": c["o_name"], "gold": 0,
+                                    "note": "人工确认：这篇没这么说，抽到就算多抽"})
+                    flush_store()
+                    st.success("已存成错例。以后跑评测，它再从这篇抽出这条就算多抽。")
+            st.divider()
+
+        def _del_and_refresh(ids: list[str], what: str) -> None:
+            n = store.delete_claims(ids) if hasattr(store, "delete_claims") else 0
+            pipeline.rebuild_edges(store)
+            flush_store()
+            st.success(f"删掉了{what} {n} 条，关系边已按剩下的证据重建。")
+            st.rerun()
+
+        n_rej = [c["claim_id"] for c in cl if c["review_status"] == "expert_rejected"]
+        n_pend = [c["claim_id"] for c in cl if c["review_status"] in ("pending", "conflict")]
+        n_conf = [c["claim_id"] for c in cl if c["review_status"] == "conflict"]
+        st.markdown("**一键清理**（点下去立刻删，不可恢复）")
+        q1, q2, q3 = st.columns(3)
+        if q1.button(f"删掉这篇已作废的 {len(n_rej)} 条", disabled=not n_rej,
+                     use_container_width=True):
+            _del_and_refresh(n_rej, "所有已作废的")
+        if q2.button(f"删掉这篇说法打架的 {len(n_conf)} 条", disabled=not n_conf,
+                     use_container_width=True):
+            _del_and_refresh(n_conf, "所有说法打架的")
+        if q3.button(f"删掉这篇待确认的 {len(n_pend)} 条", disabled=not n_pend,
+                     use_container_width=True):
+            _del_and_refresh(n_pend, "所有待确认的")
+
+        sel = st.multiselect("只想删其中几条？在这里勾（可多选）",
+                             [c["claim_id"] for c in cl], format_func=lambda k: _cl_label(
+                                 next(c for c in cl if c["claim_id"] == k)))
+        cA, cB = st.columns([1, 1])
+        if cA.button(f"删掉勾中的 {len(sel)} 条", disabled=not sel):
+            _del_and_refresh(sel, "勾中的")
+        with cB.expander(f"危险：删掉这篇抽到的全部 {len(cl)} 条"):
+            sure = st.checkbox("我确认全删，删了不可恢复")
+            if st.button("确认全删", disabled=not sure):
+                _del_and_refresh([c["claim_id"] for c in cl], "这篇全部")
+
+    if st.session_state.get("run_id"):
+        st.subheader("运行日志")
+        for log in store.list_logs(st.session_state["run_id"]):
+            st.markdown(f"- `{log['stage']}` {log['status']}　{log.get('detail') or ''}　"
+                        f"数量 {log.get('cnt')}")
+
+    if st.button("按当前证据重建关系边"):
+        n = pipeline.rebuild_edges(store)
+        st.success(f"已按当前被确认的强证据重建 {n} 条关系边")
+
+
+# ================================================================== 第二页
+elif page == "图谱审核":
+    st.header("证据审核与说法矛盾裁决")
+    st.caption("确认 = 这条我认；作废 = 这条是假的，永久丢掉并留记录。"
+               "只有「很稳」的证据会自动画进图谱；"
+               "「含糊」的，就算你点了确认，也不会被当成定论。")
+    level_help()
+
+    with st.expander("说法矛盾太多？先按地点层级重判一次（不会改动原文和证据等级）"):
+        st.caption(
+            "老规则把“分布于霸王岭 / 海南热带雨林国家公园 / 白沙”当成三条互相矛盾的结论。"
+            "其实霸王岭就在国家公园里、跨白沙和昌江，是同一个地方的三种粒度。"
+            "这个按钮会把历史说法矛盾退回待确认，按上下位关系重判：互为上下级的合并成一条边，"
+            "同级的（例如低地雨林与山地雨林）仍然保留为说法矛盾，交给你裁决。")
+        if st.button("按层级重判历史矛盾并重建关系边"):
+            r = pipeline.reassess_conflicts(store)
+            flush_store()
+            st.success(f"重判完成：退回 {r['released']} 条，仍判定说法矛盾 {r['conflict']} 条，"
+                       f"本次入库 {r['committed']} 条，当前关系边 {r['edges']} 条")
+            st.rerun()
+
+    claims = store.list_claims(status="pending") + store.list_claims(status="conflict")
+    STATUS_TEXT = {"pending": "待确认", "conflict": "说法打架",
+                   "expert_approved": "已确认", "expert_rejected": "已作废"}
+    if not claims:
+        st.success("没有待确认的证据。")
+    _LV = {"L1": "很稳", "L2": "含糊", "reject": "废"}
+    for c in claims[:80]:
+        title = f"{c['s_name']} —{ontology.REL_LABEL.get(c['rel'], c['rel'])}→ {c['o_name']}"
+        _st = STATUS_TEXT.get(c["review_status"], c["review_status"])
+        _lvw = _LV.get(c.get("evidence_level"), c.get("evidence_level") or "")
+        with st.expander(f"{title}　机器把握 {c['confidence']}　{_lvw}　{_st}"):
+            lit = store.get_literature(c.get("doc_id", "")) or {}
+            st.markdown(f"**来源**：{lit.get('title') or '未知'}　第 {c.get('page')} 页")
+            st.markdown(f"**原文**：「{c.get('quote')}」")
+            _qzh = zh_text(c.get("quote"))
+            if _qzh:
+                st.info("中文：" + _qzh)
+            if c.get("reject_reason"):
+                st.warning(c["reject_reason"])
+            c1, c2 = st.columns(2)
+            if c1.button("确认", key=f"ok_{c['claim_id']}"):
+                store.set_claim_status(c["claim_id"], "expert_approved")
+                store.add_expert_edit({"claim_id": c["claim_id"], "action": "approve",
+                                       "reviewer": "课题组成员", "reason": "人工复核通过"})
+                pipeline.rebuild_edges(store)
+                flush_store()
+                st.rerun()
+            if c2.button("作废", key=f"no_{c['claim_id']}"):
+                store.set_claim_status(c["claim_id"], "expert_rejected", "专家作废")
+                store.add_expert_edit({"claim_id": c["claim_id"], "action": "reject",
+                                       "reviewer": "课题组成员", "old_value": c["o_name"],
+                                       "reason": "专家作废"})
+                flush_store()
+                st.rerun()
+
+            with st.form(key=f"ovr_{c['claim_id']}"):
+                st.caption("改值：模型抽错了就自己改，改完自动采纳并留痕")
+                os_, orel, oo = st.columns(3)
+                n_s = os_.text_input("主语", value=c["s_name"], key=f"ns_{c['claim_id']}")
+                n_rel = orel.selectbox("关系", list(ontology.RELATIONS),
+                                       index=list(ontology.RELATIONS).index(c["rel"])
+                                       if c["rel"] in ontology.RELATIONS else 0,
+                                       format_func=lambda k: ontology.REL_LABEL.get(k, k),
+                                       key=f"nr_{c['claim_id']}")
+                n_o = oo.text_input("宾语", value=c["o_name"], key=f"no2_{c['claim_id']}")
+                reason = st.text_input("改值理由（必填）", key=f"rs_{c['claim_id']}")
+                if st.form_submit_button("改并采纳"):
+                    try:
+                        expert.override_claim(store, c["claim_id"], n_s, n_rel, n_o, reason)
+                        st.success("已改值并采纳，关系边已重建")
+                        st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
+
+    st.divider()
+    st.subheader("说法矛盾裁决：数值区间先做一次机器判断")
+    conflicts = store.list_claims(status="conflict")
+    notes = expert.conflict_notes(conflicts)
+    if not notes:
+        st.caption("当前没有单值关系的说法矛盾。")
+    for n in notes:
+        st.markdown(f"**{n['subject']} —{n['rel_label']}→** 共有 {len(n['claims'])} 条取值")
+        for p in n["pairs"]:
+            st.markdown(f"- 「{p['a']}」 vs 「{p['b']}」：{p['verdict']}，{p['note']}")
+        for cl in n["claims"]:
+            st.caption(f"　证据 {cl['claim_id']}　取值 {cl['object']}　置信度 {cl['confidence']}")
+
+    st.divider()
+    st.subheader("知识层关系边")
+    edges = store.list_edges()
+    if not edges:
+        st.info("还没有被确认的关系。跑完流水线后这里会显示。")
+    for e in edges[:100]:
+        st.markdown(f"- {e['s_name']} —{ontology.REL_LABEL.get(e['rel'], e['rel'])}→ {e['o_name']}"
+                    f"　置信度 {round(float(e['confidence']), 2)}　证据 {len(e.get('claim_ids', []))} 条")
+
+    st.divider()
+    st.subheader("专家修改留痕")
+    edits = store.list_expert_edits()
+    if not edits:
+        st.caption("暂无")
+    for ed in edits[:40]:
+        st.markdown(f"- `{ed['ts']}` {ed['action']}　证据 {ed['claim_id']}　"
+                    f"{ed.get('reason') or ''}　操作人 {ed.get('reviewer')}")
+
+
+# ================================================================== 图谱可视化
+elif page == "知识图谱":
+    st.header("知识图谱（全量）")
+    st.caption("这张图就是智能体的知识储备量：每跑一篇文献、每确认一条证据，这里就多一个点、多一条线。"
+               "实线＝很稳的证据，虚线＝含糊的，灰虚线＝抽出来还没确认的。")
+
+    lit_stats = store.stats()
+    payload = graph_view.build_payload(store)
+    s = payload["stats"]
+    c1, c2, c3, c4, c5 = st.columns(5)
+    c1.metric("入库文献", lit_stats["literature"])
+    c2.metric("抽出证据", lit_stats["claim"])
+    c3.metric("实体", lit_stats["entity"])
+    c4.metric("已确认关系", lit_stats["edge"])
+    c5.metric("待确认关系", s.get("pending", 0))
+    st.caption(f"图上画了 {s['nodes']} 个节点、{s['edges']} 条线（待确认证据的端点也算进来，"
+               f"所以比侧栏的库内实体数多一点）。数字只会往上长：文献进来 → 抽证据 → 证据被确认 → 边进图。"
+               "想看它变大的过程，去「文献管理」多喂两篇，再回来刷新。")
+
+    with st.expander("这些知识是谁贡献的？每篇文献往图里加了什么"):
+        accepted_ids = {cid for e in store.list_edges() for cid in (e.get("claim_ids") or [])}
+        rows: dict[str, dict] = {}
+        for c in store.list_claims():
+            d = c.get("doc_id") or "（未知来源）"
+            r = rows.setdefault(d, {"claims": 0, "L1": 0, "edges": set(), "ok": 0})
+            r["claims"] += 1
+            if c.get("evidence_level") == "L1":
+                r["L1"] += 1
+            if c["claim_id"] in accepted_ids:
+                r["ok"] += 1
+                r["edges"].add((c["s_name"], c["rel"], c["o_name"]))
+        if not rows:
+            st.caption("还没有任何文献跑过流水线。")
+        for doc_id, r in sorted(rows.items(), key=lambda kv: -len(kv[1]["edges"])):
+            lit = store.get_literature(doc_id) or {}
+            title = (lit.get("title") or doc_id)[:52]
+            bar = "█" * min(24, max(1, len(r["edges"])))
+            st.markdown(f"- **{title}**　证据 {r['claims']} 条（很稳 {r['L1']}，已确认 {r['ok']}）"
+                        f"　贡献关系 **{len(r['edges'])}** 条　{bar}")
+        st.caption("贡献关系 = 这篇文献的确认证据在图上新增/加强了几条边。同一个结论被两篇文献支持时只算一条边，"
+                   "所以两篇加起来可能比总数多。")
+
+    if not payload["nodes"]:
+        st.info("还没有入库的关系。先去「文献管理」跑流水线，或在「图谱审核」里确认证据。")
+    else:
+        st.caption("拖空白处平移，滚轮缩放，点节点看它连着谁、依据哪句话；左上搜索框输入名字回车会自动跳过去。")
+        st_html(graph_view.render_html(payload, height=780), height=800, scrolling=False)
+        with st.expander("看不清图？看文字版邻接表"):
+            for e in store.list_edges():
+                st.markdown(f"- **{e['s_name']}** —{ontology.REL_LABEL.get(e['rel'], e['rel'])}→ "
+                            f"**{e['o_name']}**　置信度 {round(float(e['confidence']), 2)}　"
+                            f"证据 {len(e.get('claim_ids', []))} 条")
+
+    st.divider()
+    st.subheader("每条关系是从哪篇文章、哪句话来的")
+    st.caption("图只能看形状，这一节回答评委一定会问的那句「你凭什么这么说」："
+               "每一条关系下面，摆着支撑它的原始证据——原句、哪篇文献、第几段、第几个字，"
+               "旁边有按钮直接打开那篇论文。原句对不上，这条关系就不该留。")
+    evidence_view.render(store)
+
+    st.divider()
+    st.subheader("图谱里有哪些东西")
+    by_type: dict[str, list[str]] = {}
+    for ent in store.list_entities():
+        by_type.setdefault(ent["type"], []).append(ent["name"])
+    for etype, names in sorted(by_type.items()):
+        label, color = graph_view._style(etype)
+        shown = []
+        for n in sorted(names):
+            z = zh_text(n)
+            shown.append(f"{n}（{z}）" if z and z != n else n)
+        st.markdown(f"- **{label}**（{len(names)}）：{'、'.join(shown)}")
+
+
+# ================================================================== 图谱问答
+elif page == "问图谱":
+    st.header("直接问图谱")
+    st.caption("像跟豆包聊天一样问一句话：系统先从图谱里捞出相关的那一小块，再让模型只按这块内容回答，"
+               "并标出依据是哪条关系、哪句原文。检索不花钱，调模型才花钱。")
+
+    st.markdown("**花钱提示**：每问一句 = 1 次模型调用（DeepSeek，通常一两分钱）。"
+                "侧栏「哪些操作花钱？」里能看到自应用启动以来的累计调用次数。")
+
+    hist = st.session_state.setdefault("qa_hist", [])
+    if hist and st.button("清空对话"):
+        st.session_state["qa_hist"] = []
+        st.rerun()
+
+    if not hist:
+        st.markdown("**不知道问什么？点一个试试：**")
+        cols = st.columns(2)
+        for i, ex in enumerate(ask.EXAMPLES):
+            if cols[i % 2].button(ex, key=f"qa_ex_{i}"):
+                with st.spinner("正在查图谱、组织回答……"):
+                    hist.append({"q": ex, "r": ask.answer(store, ex, client)})
+                st.rerun()
+
+    for turn in hist:
+        with st.chat_message("user"):
+            st.markdown(turn["q"])
+        with st.chat_message("assistant"):
+            r = turn.get("r") or {}
+            if r.get("mode") == "empty":
+                st.warning(r.get("answer") or "没检索到相关内容。")
+            else:
+                st.markdown(r.get("answer") or "")
+                meta = []
+                if r.get("confidence"):
+                    meta.append(f"把握度：{r['confidence']}")
+                if r.get("used"):
+                    meta.append("引用：" + "、".join(r["used"]))
+                meta.append(f"检索到 {len(r.get('facts', []))} 条相关关系"
+                            f"（图谱共 {r.get('total_edges', 0)} 条）")
+                if r.get("seeds"):
+                    meta.append("命中实体：" + "、".join(r["seeds"][:5]))
+                st.caption("　·　".join(meta))
+                if r.get("gaps"):
+                    st.warning("图谱里还缺：" + r["gaps"])
+                if r.get("facts"):
+                    with st.expander(f"看依据（{len(r['facts'])} 条关系，带原文）"):
+                        for f in r["facts"]:
+                            tag = "　`待确认未确认`" if f["status"] == "pending" else ""
+                            st.markdown(f"**[{f['no']}] {f['s']} —{f['rel_label']}→ {f['o']}**"
+                                        f"　机器把握 {f['conf']}　"
+                                        f"{ {'L1': '很稳', 'L2': '含糊', 'reject': '废'}.get(f['level'], f['level']) }{tag}")
+                            if f.get("doc_title"):
+                                st.caption("来源：" + f["doc_title"])
+                            if f.get("quote"):
+                                st.markdown(f"> {f['quote']}")
+                                _fzh = zh_text(f["quote"])
+                                if _fzh:
+                                    st.caption("中文：" + _fzh)
+                sub = r.get("sub") or {}
+                if sub.get("nodes"):
+                    st.caption("这次回答用到的图谱部分（点节点能看它连到谁）：")
+                    st_html(graph_view.render_html(sub, height=360), height=380, scrolling=False)
+
+    if not MODEL_OK:
+        st.warning("问答要调模型：先在左侧填你自己的 API Key，否则问不了。")
+    q = st.chat_input("问一句：霸王岭最要紧的威胁是什么？", disabled=not MODEL_OK)
+    if q:
+        with st.spinner("正在查图谱、组织回答……"):
+            hist.append({"q": q, "r": ask.answer(store, q, client)})
+        st.rerun()
+
+
+# ================================================================== 第三页
+elif page == "决策报告":
+    st.header("决策报告")
+    st.caption("监测数据按阈值触发问题，去知识图谱取措施，过三道校验，再过认知陷阱判据，才出报告。")
+
+    with st.expander("不想做表格？直接用大白话说一块林子的情况", expanded=False):
+        st.caption("例子：霸王岭 BWL-09 这块地，面积110公顷，郁闭度45%，海拔950米，坡度18度，"
+                   "隔离度3.4公里，榕属每公顷2.6株，有4群长臂猿，离公路600米，"
+                   "干扰指数0.8，年降雨2400毫米。缺哪项它会告诉你，补上就行。")
+        nl_text = st.text_area("把监测情况写成一段话", height=110, key="nl_text")
+        if st.button("识别这段话里的数字（调一次模型）", disabled=not MODEL_OK):
+            if nl_text.strip():
+                row, notes, method = survey_nl.parse_free_text(nl_text)
+                st.session_state["nl_row"] = row
+                st.session_state["nl_notes"] = notes
+                st.session_state["nl_method"] = method
+            else:
+                st.warning("先写一段话再点。")
+        if st.session_state.get("nl_row"):
+            st.caption("解析方式：" + st.session_state.get("nl_method", ""))
+            for n in st.session_state.get("nl_notes", []):
+                st.warning(n)
+            st.markdown("**核对数字，听错了就改，改完再出报告。**")
+            row = st.session_state["nl_row"]
+            with st.form("nl_confirm"):
+                vals: dict = {}
+                cols = st.columns(3)
+                for i, f in enumerate(survey_mod.FIELDS):
+                    label = f["label"] + ("（必填）" if f["required"] else "（可空）")
+                    vals[f["name"]] = cols[i % 3].text_input(
+                        label, value=row.get(f["name"], ""), key="nl_" + f["name"])
+                submitted_nl = st.form_submit_button("数字没问题，生成决策报告", type="primary")
+            if submitted_nl:
+                cleaned, errs = survey_nl.confirm_row(vals)
+                if errs:
+                    st.error("还有字段不合格：")
+                    for e in errs:
+                        st.markdown(f"- {e}")
+                else:
+                    store.add_survey(cleaned)
+                    run_id = pipeline.new_run_id()
+                    rpt = report.assemble(store, cleaned, client, run_id, proposed=[])
+                    st.session_state["rpt"] = rpt
+                    st.session_state["rpt_path"] = report.save_report(rpt["markdown"], run_id)
+                    flush_store()
+
+    st.subheader("一、监测数据")
+    up = st.file_uploader("CSV（字段模板见 data/sample_survey.csv）", type=["csv"])
+    csv_path = None
+    use_demo = False
+    if up is not None:
+        csv_path = config.DATA_DIR / up.name
+        csv_path.write_bytes(up.getbuffer())
+    else:
+        use_demo = st.checkbox("使用内置样例数据", value=True)
+        demo = config.DATA_DIR / "sample_survey.csv"
+        if use_demo and demo.exists():
+            csv_path = demo
+
+    proposed: list[str] = []
+    surveys, errors = [], []
+    if csv_path:
+        surveys, errors = survey_mod.load_survey_csv(csv_path)
+    elif use_demo:
+        # 云端解包目录里没有数据文件时，直接用代码里内嵌的三个斑块
+        surveys = DEMO_SURVEYS
+        st.caption("当前用的是代码内置的三个斑块（BWL-01 确实退化 / BWL-02 本来达标 / BWL-03 海拔错配）")
+    if csv_path or use_demo:
+        if errors:
+            st.error("字段校验未通过：")
+            for e in errors[:20]:
+                st.markdown(f"- {e}")
+        if surveys:
+            patch = st.selectbox("选择斑块", [s["patch_id"] for s in surveys])
+            chosen = next(s for s in surveys if s["patch_id"] == patch)
+            st.markdown(f"- 郁闭度 {chosen['canopy_cover_pct']}%　海拔 {chosen['elevation_m']} m　"
+                        f"隔离度 {chosen['patch_isolation_km']} km")
+            st.markdown(f"- 榕属密度 {chosen['fig_density_per_ha']} 株每公顷　"
+                        f"群体数 {chosen['group_count']}　人为干扰指数 {chosen['human_disturbance_index']}")
+            st.markdown("**专家方案复核（可不填）**：把现成方案放进来，让判据说一句该不该做。")
+            proposed = st.multiselect("拟实施措施", list(traps.MEASURE_PRECONDITION.keys()), default=[])
+
+            if st.button("生成决策报告", type="primary", disabled=not MODEL_OK):
+                store.add_survey(chosen)
+                run_id = pipeline.new_run_id()
+                rpt = report.assemble(store, chosen, client, run_id, proposed=proposed)
+                st.session_state["rpt"] = rpt
+                st.session_state["rpt_path"] = report.save_report(rpt["markdown"], run_id)
+                flush_store()
+
+    rpt = st.session_state.get("rpt")
+    if rpt:
+        st.divider()
+        st.subheader("二、三道校验结果")
+        for m in rpt["formal"]:
+            st.success(f"正式措施：{m['measure']}　针对「{'、'.join(m['problem_labels'])}」")
+        for m in rpt["reference"]:
+            st.warning(f"参考意见：{m['measure']}　未通过：" + "；".join(m.get("fail_reasons", [])))
+
+        st.divider()
+        st.subheader("三、认知陷阱筛查")
+        if rpt.get("traps"):
+            for a in rpt["traps"]:
+                st.error(f"【{a['code']}｜{a['severity']}】{a['title']}\n\n"
+                         f"数据依据：{a['evidence']}\n\n处理建议：{a['action']}")
+        else:
+            st.info("未命中任何认知陷阱：本斑块确实存在退化，措施与问题对应。")
+
+        st.divider()
+        st.subheader("四、这份报告用到的图谱路径")
+        used = [m["measure"] for m in rpt["formal"] + rpt["reference"]]
+        sub = graph_view.build_payload(store, seeds=used) if used else {"nodes": [], "stats": {}}
+        if sub["nodes"]:
+            st.caption("只画这份报告真正走过的部分：问题 → 措施 → 它针对的对象。"
+                       "每条线都能点开看到依据哪句原文。")
+            st_html(graph_view.render_html(sub, height=430), height=450, scrolling=False)
+        else:
+            st.info("这份报告没有用到图谱边（可能全部来自专家种子措施）。")
+
+        st.divider()
+        st.subheader("五、报告正文")
+        st.markdown(rpt["markdown"])
+        path = st.session_state.get("rpt_path")
+        if path:
+            st.download_button("下载 Markdown 报告",
+                               data=pathlib.Path(path).read_text(encoding="utf-8"),
+                               file_name=pathlib.Path(path).name,
+                               mime="text/markdown")
+
+
+# ================================================================== 第四页
+else:
+    st.header("一键体检")
+    st.markdown(
+        "**这一页只干一件事**：点一次按钮，机器自己把「证据靠不靠得住」查完，"
+        "最后告诉你三句话——**能不能用、哪里不行、怎么改**。\n\n"
+        "它会依次自动做四件事，不需要你决定顺序，也不需要你翻原文：\n"
+        "1. **对出处**：每条证据抄的那句原话，去原文里逐字搜，搜不到就是编的；\n"
+        "2. **换人读**：让另一个模型（现在用的是 DeepSeek）从零重读同一批原文，看它读到的是不是同一批结论；\n"
+        "3. **考裁判**：先拿几条故意改错的假结论考它，它抓不住就没资格判真条目；\n"
+        "4. **判真条目**：裁判拿着原文逐条看，这条结论原文到底说没说。\n\n"
+        "全程约两分钟、三角钱以内（用的是你自己的 key）。")
+    if not CROSS_OK:
+        st.warning("左侧「② 第二个模型」还没填 key，第 2–4 步跑不了。填一个别的模型（现在填的是 DeepSeek）再来。")
+
+    if st.button("开始体检（一步跑完）", type="primary", use_container_width=True,
+                 disabled=not CROSS_OK, key="health_run"):
+        _pools = [x["doc_id"] for x in store.list_literature()
+                  if x.get("verify_status") in ("verified", "user_uploaded")
+                  and (store.list_chunks(x["doc_id"]) or [])][:3]
+        _rep = {"hard": None, "cross": None, "cal": None, "judge": None}
+        with st.status("正在体检，别关页面……", expanded=True) as _stt:
+            _stt.write("① 核对全库每条证据的引用：原话到底在不在原文里")
+            _rep["hard"] = audit.hard_audit(store)
+            _h = _rep["hard"]
+            _stt.write(f"　　完成：{_h['n_claim']} 条，引用搜不到 {_h['n_quote_missing']} 条，"
+                       f"类型不合本体 {_h['n_type_bad']} 条")
+            _stt.write("② 让第二个模型独立重读前 3 篇的各 8 块原文（它看不到主模型的答案）")
+            _rep["cross"] = audit.cross_stats(store, _pools, llm_mod.get_cross_llm(), 8)
+            _c = _rep["cross"]
+            _stt.write(f"　　完成：读 {_c['n_chunks']} 块，主模型 {_c['main_n']} 条，"
+                       f"第二个模型 {_c['second_n']} 条，两边都认 {_c['both']} 条")
+            _stt.write("③ 出 4 道已知答案的假题考裁判（把结论的宾语换成明显不搭的东西）")
+            _rep["cal"] = audit.judge_calibration(store, llm_mod.get_cross_llm(), 4)
+            _stt.write(f"　　完成：抓住 {_rep['cal']['caught']}/{_rep['cal']['n']} 条假题")
+            if _rep["cal"]["n"] and _rep["cal"]["rate"] >= 0.75:
+                _stt.write("④ 裁判合格，开始判 10 条真条目（每条判两次取一致）")
+                _rep["judge"] = audit.judge_library(store, _pools, llm_mod.get_cross_llm(), 10)
+                _stt.write(f"　　完成：核 {_rep['judge']['n']} 条，"
+                           f"原文支持 {_rep['judge']['ok']} 条，不支持 {_rep['judge']['bad']} 条")
+            else:
+                _stt.write("④ 裁判没考过，跳过判真条目（免得用它瞎判）")
+            _stt.update(label="体检完成", state="complete", expanded=False)
+        st.session_state["health"] = _rep
+
+    _r = st.session_state.get("health")
+    if _r and _r.get("hard"):
+        _h, _c, _cal, _j = _r["hard"], _r["cross"], _r["cal"], _r["judge"]
+
+        def _grade(rate, good, warn):
+            return "good" if rate >= good else ("warn" if rate >= warn else "bad")
+
+        # (名字, 结果文字, 等级, 好的标准, 什么意思, 不行会怎样, 怎么改)
+        _rows = []
+        _rows.append(("引用对得上原文", f"{_h['quote_rate'] * 100:.1f}%",
+                      _grade(_h["quote_rate"], 0.98, 0.90), "≥98%",
+                      "每条证据抄的原话，都能在原文里逐字找到",
+                      "搜不到就是编的，等于假证据",
+                      "把搜不到的作废（下面一键）"))
+        _rows.append(("数字没被改", f"{_h['num_rate'] * 100:.1f}%" if (_h["n_num_ok"] + _h["n_num_bad"]) else "无数字",
+                      _grade(_h["num_rate"], 0.99, 0.95) if (_h["n_num_ok"] + _h["n_num_bad"]) else "good", "≥99%",
+                      "原话里的数字，原文里也是这个数",
+                      "数字被改，结论会直接错，而且看不出来",
+                      "逐条核对数字（下面列出来）"))
+        _rows.append(("主宾类型合规则", f"{_h['type_rate'] * 100:.1f}%",
+                      _grade(_h["type_rate"], 0.95, 0.85), "≥95%",
+                      "主语宾语是不是该出现在这个关系里（比如“封山育林”不能“分布于”某地）",
+                      "类型乱了，图谱连出来的边是错的",
+                      "改类型或作废（下面列出来）"))
+        _rows.append(("证据等级填全", f"{_h['level_rate'] * 100:.1f}%",
+                      _grade(_h["level_rate"], 0.98, 0.80), "≥98%",
+                      "每条都有“很稳/含糊/废”这三档里的一个",
+                      "空着的条目在统计和报告里会被漏掉",
+                      "按规则补成 L2（下面一键）"))
+        if _c:
+            _rows.append(("换模型重读也读到（精确）", f"{_c['precision'] * 100:.0f}%",
+                          _grade(_c["precision"], 0.80, 0.60), "≥80%",
+                          "主模型抽的结论里，另一个模型也独立抽到的比例",
+                          "低说明主模型爱多抽（把不是结论的话也当结论）",
+                          "把每块的抽取条数上限调低，或换更强的主模型"))
+            _rows.append(("该抽的没漏（召回）", f"{_c['recall'] * 100:.0f}%",
+                          _grade(_c["recall"], 0.70, 0.50), "≥70%",
+                          "另一个模型抽到的结论里，主模型也抽到的比例",
+                          "低说明主模型在漏抽，图谱会缺东西",
+                          "加大每块字数上限，或在流水线里重抽这一篇"))
+        if _cal and _cal["n"]:
+            _rows.append(("裁判可信", f"{_cal['rate'] * 100:.0f}%（{_cal['caught']}/{_cal['n']} 假题）",
+                          _grade(_cal["rate"], 0.75, 0.5), "≥75%",
+                          "拿故意改错的假结论考它，它能不能判“不支持”",
+                          "抓不住假题，说明它的判卷是瞎给，用了等于没判",
+                          "换一家模型当裁判（左侧②），再体检一次"))
+        if _j and _j["n"]:
+            _badr = _j["bad"] / _j["n"]
+            _rows.append(("原文没被读反", f"不支持 {_j['bad']}／支持 {_j['ok']}／拿不准 {_j['meh']}",
+                          "good" if _badr <= 0.05 else ("warn" if _badr <= 0.15 else "bad"),
+                          "不支持 ≤5%",
+                          "裁判拿原文逐条核：明确说“原文不支持”的越少越好",
+                          "有“不支持”就是把原文读反了，这种必须删",
+                          "把判“不支持”的作废（下面一键）"))
+
+        _bad = [r for r in _rows if r[2] == "bad"]
+        _warn = [r for r in _rows if r[2] == "warn"]
+        _icon = {"good": "🟢", "warn": "🟡", "bad": "🔴"}
+
+        if _bad:
+            st.error("**结论：暂时不能当正式结果用。** 有 "
+                     + "、".join(r[0] for r in _bad)
+                     + " 亮红灯。先按下面的「一键整改」修，再体检一次。")
+        elif _warn:
+            st.warning("**结论：能用，但有小毛病。** "
+                       + "、".join(r[0] for r in _warn)
+                       + " 亮黄灯，修完更稳，不改也能跑，但答辩时会被问。")
+        else:
+            st.success("**结论：这套数据可以当正式结果用。** 出处对得上、没有编造、换模型读也一致、裁判可靠。"
+                       "这一段可以原样写进论文的「系统测试」，数字都带样本量。")
+
+        st.dataframe(
+            [{"": _icon[r[2]], "检查什么": r[0], "现在": r[1], "合格线": r[3]} for r in _rows],
+            use_container_width=True, hide_index=True)
+
+        if _j and _j["n"] and _j["meh"] / max(1, _j["n"]) >= 0.3:
+            st.caption(f"另外有 {_j['meh']} 条裁判判“拿不准”：原文写得绕，它不敢下结论。"
+                       "这不算错，但会让支持率显得低——把上一步判卷条数加大再跑一次，样本越大区间越窄。")
+        _probs = [r for r in _rows if r[2] != "good"]
+        if _probs:
+            st.markdown("**这几项不合格，分别是什么意思、会有什么后果、怎么改：**")
+            for r in _probs:
+                st.markdown(f"{_icon[r[2]]} **{r[0]}（现在 {r[1]}，合格线 {r[3]}）**")
+                st.caption(f"这是什么：{r[4]}　｜　不改会怎样：{r[5]}　｜　怎么改：{r[6]}")
+        else:
+            st.caption("七项全绿，没有要改的地方。")
+
+        # ---- 一键整改：只做机器能确定的事
+        _ids_q = [x["claim_id"] for x in _h["bad_quote"] if x["why"] == "引用在原文里搜不到"]
+        _ids_l = [x["claim_id"] for x in _h["bad_level"]]
+        _ids_j = [j["claim_id"] for j in (_j["judged"] if _j else []) if j["verdict"] == "不支持"]
+        _n_auto = len(_ids_q) + len(_ids_l) + len(set(_ids_j))
+        if _n_auto:
+            st.markdown(f"**一键整改**：下面这些是机器能 100% 确定的事，不需要你判断——"
+                        f"作废 {len(_ids_q)} 条编的、补 {len(_ids_l)} 条空等级、"
+                        f"作废 {len(set(_ids_j))} 条原文不支持的。")
+            if st.button(f"改这 {_n_auto} 处", key="health_fix"):
+                for cid in _ids_q:
+                    store.set_claim_status(cid, "rejected", "体检：引用在原文中搜不到")
+                for cid in _ids_l:
+                    store.update_claim(cid, evidence_level="L2")
+                for cid in set(_ids_j):
+                    store.set_claim_status(cid, "rejected", "体检：裁判判原文不支持")
+                flush_store()
+                st.session_state.pop("health", None)
+                st.success(f"改完了 {_n_auto} 处。再点一次「开始体检」，看新的结论。")
+        _manual = [r for r in _rows if r[2] != "good" and r[0] in
+                   ("换模型重读也读到（精确）", "该抽的没漏（召回）", "裁判可信")]
+        if _manual:
+            st.markdown("**这几项机器改不了，要你做一个选择：**")
+            for r in _manual:
+                st.caption(f"{_icon[r[2]]} {r[0]}——{r[6]}")
+
+        with st.expander("为什么要查这几项？（30 秒读完，答辩可以直接讲）"):
+            st.markdown(
+                "**查出处**：机器判不了“这条知识在自然界对不对”，但判得了“这话是不是从这篇论文里读出来的”。"
+                "原话搜不到 = 编的，这一类必须删，没什么可讨论的。\n\n"
+                "**换人读**：一个人抽、一个人判，永远觉得自己对。换另一个模型从零读同一段，"
+                "两边都读到的才叫稳；只有一边读到的，说明这段文字本身难读，不是“谁错了”。\n\n"
+                "**先考裁判**：裁判也会瞎说“支持”。所以先给它 4 道已知答案的假题（把宾语换成明显不搭的东西），"
+                "它抓不住就没资格判真条目。这是让自动判卷可信的唯一办法。\n\n"
+                "**为什么报区间不报一个数**：抽 16 条估出来的比例，本身带误差；"
+                "只报 56% 会让人以为精确到个位，报「56%，区间 37–72%」才是诚实的说法。\n\n"
+                "**这套系统一共几道关**：论文真不真（Crossref/OpenAlex 双查）→ 原话在不在原文（逐字搜）→ "
+                "关系合不合本体（类型检查）→ 换模型读是否一致 → 裁判判原文是否支持 → 决策时再加“该不该花钱”的规则。")
+
+# ---------------------------------------------------------------- 收尾：英文自动中文
+# 页面全部画完后再统一翻，这样一页最多花一次调用；翻完重画，这一页的英文就都带中文了。
+zh_flush()
+
+
+
+
+

@@ -4,4 +4,3 @@ pypdf>=4.0
 neo4j>=5.0
 pg8000>=1.30
 # rebuild: 2026-12-10 zh-title 独立表
-pymupdf>=1.24

@@ -1822,26 +1822,29 @@ elif page == "问图谱":
                                     st.caption(f"原文链接：{c['url']}")
                                 psg = f.get("passage") or {}
                                 if psg.get("hit") or psg.get("before"):
-                                    with st.expander("看原文整段（黄色那句就是它引的）"):
-                                        where = []
-                                        if psg.get("page"):
-                                            where.append(f"第 {psg['page']} 页")
-                                        if psg.get("section"):
-                                            where.append(str(psg["section"]))
-                                        if psg.get("total"):
-                                            where.append(f"整段共 {psg['total']} 字")
-                                        if where:
-                                            st.caption("　·　".join(where))
-                                        _b = _html.escape(psg.get("before") or "")
-                                        _h = _html.escape(psg.get("hit") or "")
-                                        _a = _html.escape(psg.get("after") or "")
-                                        st.markdown(
-                                            '<div style="max-height:280px;overflow:auto;background:#fafbfc;'
-                                            'border:1px solid #e6ebf0;border-radius:8px;padding:10px 12px;'
-                                            'font-size:13px;line-height:1.8;color:#31404f">…'
-                                            + _b + '<mark style="background:#ffe98a;color:#1f2d3a">'
-                                            + _h + '</mark>' + _a + '…</div>',
-                                            unsafe_allow_html=True)
+                                    where = []
+                                    if psg.get("page"):
+                                        where.append(f"第 {psg['page']} 页")
+                                    if psg.get("section"):
+                                        where.append(str(psg["section"]))
+                                    if psg.get("total"):
+                                        where.append(f"整段共 {psg['total']} 字")
+                                    _b = _html.escape(psg.get("before") or "")
+                                    _h = _html.escape(psg.get("hit") or "")
+                                    _a = _html.escape(psg.get("after") or "")
+                                    # 内层再用 st.expander 会嵌套报错，这里用原生 details 折叠
+                                    st.markdown(
+                                        '<details style="margin:4px 0 8px">'
+                                        '<summary style="cursor:pointer;font-size:13px;color:#2f6fb3">'
+                                        '看原文整段（黄色那句就是它引的）</summary>'
+                                        '<div style="font-size:12px;color:#8a97a5;margin:6px 0 4px">'
+                                        + _html.escape("　·　".join(where)) + '</div>'
+                                        '<div style="max-height:280px;overflow:auto;background:#fafbfc;'
+                                        'border:1px solid #e6ebf0;border-radius:8px;padding:10px 12px;'
+                                        'font-size:13px;line-height:1.8;color:#31404f">…'
+                                        + _b + '<mark style="background:#ffe98a;color:#1f2d3a">'
+                                        + _h + '</mark>' + _a + '…</div></details>',
+                                        unsafe_allow_html=True)
                                 if f.get("quote"):
                                     _fzh = zh_text(f["quote"])
                                     if _fzh:

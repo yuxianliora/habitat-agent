@@ -1,4 +1,4 @@
-"""Streamlit 界面：文献管理 / 图谱审核 / 决策报告 / 评测自检。
+"""Streamlit 界面：文献管理 / 图谱审核 / 知识图谱 / 问图谱（含处置报告）/ 评测自检。
 
 启动：streamlit run app.py
 云端：Streamlit Community Cloud 上无法访问本机 Neo4j，这里会自动退回 SQLite，
@@ -521,7 +521,9 @@ def level_help() -> None:
 st.sidebar.title("生境修复智能体")
 st.sidebar.checkbox("英文自动翻成中文（整站生效；翻过的记住，一页最多一次调用）",
                     value=True, key="zh_auto")
-page = st.sidebar.radio("功能", ["文献管理", "图谱审核", "知识图谱", "问图谱", "决策报告", "一键体检"],
+if st.session_state.get("page") == "决策报告":
+    st.session_state["page"] = "问图谱"
+page = st.sidebar.radio("功能", ["文献管理", "图谱审核", "知识图谱", "问图谱", "一键体检"],
                         key="page")
 st.sidebar.caption(f"存储后端：{store.backend}　抽取模式：{client.mode}")
 st.sidebar.caption(ontology.describe())
@@ -547,8 +549,8 @@ with st.sidebar.expander("哪些操作花钱？（只有调模型才花钱）"):
         "**会调 DeepSeek 的操作**\n\n"
         "- 开始流水线：每段正文 1 次抽取 + 每条关系 1 次事实核查，文献越多越贵\n"
         "- 问图谱（知识图谱问答）：每问一句 1 次\n"
-        "- 决策报告 → 识别这段话里的数字：1 次\n"
-        "- 生成决策报告：每条候选措施 1 次适宜性判断 + 1 次事实核查\n\n"
+        "- 问图谱页下半段「给一块林子出处置报告」：识别那段话里的数字 1 次；"
+        "生成报告时每条候选措施 1 次适宜性判断 + 1 次事实核查\n\n"
         "**不花钱的操作**\n\n"
         "- 检索文献、真伪校验（OpenAlex / Crossref 免费接口）\n"
         "- 上传文献、确认、作废、改值、重判说法矛盾、重建关系边\n"
@@ -1709,7 +1711,8 @@ elif page == "知识图谱":
 elif page == "问图谱":
     st.header("直接问图谱")
     st.caption("像跟豆包聊天一样问一句话：系统先从图谱里捞出相关的那一小块，再让模型只按这块内容回答，"
-               "并标出依据是哪条关系、哪句原文。检索不花钱，调模型才花钱。")
+               "并标出依据是哪条关系、哪句原文。检索不花钱，调模型才花钱。"
+               "往下拉还有一个用法：给它一块林子的数据，让它出带依据的处置报告。")
 
     st.markdown("**花钱提示**：每问一句 = 1 次模型调用（DeepSeek，通常一两分钱）。"
                 "侧栏「哪些操作花钱？」里能看到自应用启动以来的累计调用次数。")
@@ -1777,9 +1780,9 @@ elif page == "问图谱":
         st.rerun()
 
 
-# ================================================================== 第三页
-elif page == "决策报告":
-    st.header("决策报告")
+
+    st.divider()
+    st.subheader("另一个用法：给一块林子出处置报告")
     st.caption("监测数据按阈值触发问题，去知识图谱取措施，过三道校验，再过认知陷阱判据，才出报告。")
 
     with st.expander("不想做表格？直接用大白话说一块林子的情况", expanded=False):
@@ -1905,7 +1908,6 @@ elif page == "决策报告":
                                data=pathlib.Path(path).read_text(encoding="utf-8"),
                                file_name=pathlib.Path(path).name,
                                mime="text/markdown")
-
 
 # ================================================================== 第四页
 else:

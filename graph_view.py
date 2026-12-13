@@ -188,9 +188,9 @@ def _layout(nodes: list[dict], edges: list[dict], width: float = 1080, height: f
     idx.sort(key=lambda u: -deg.get(u, 0))
     force: dict[str, list[float]] = {u: [0.0, 0.0] for u in pos}
     dense_graph = n <= 160
-    k = 0.55 if dense_graph else 0.30
-    iters = 70 if dense_graph else 30
-    pull = 0.016 if dense_graph else 0.02
+    k = 0.78 if dense_graph else 0.34
+    iters = 95 if dense_graph else 32
+    pull = 0.011 if dense_graph else 0.018
     for it in range(iters):
         for f in force.values():
             f[0] = f[1] = 0.0
@@ -204,9 +204,9 @@ def _layout(nodes: list[dict], edges: list[dict], width: float = 1080, height: f
                     dx, dy, d2 = rnd.uniform(-1, 1), rnd.uniform(-1, 1), 1e-3
                 d = math.sqrt(d2)
                 # 只在挨太近时排斥，远了不管，免得整图被斥力撑开
-                if d > 1.02:
+                if d > 1.45:
                     continue
-                rep = min(k * k / max(d, 0.08), 0.30) * (1 - d / 1.02)
+                rep = min(k * k / max(d, 0.08), 0.30) * (1 - d / 1.45)
                 force[u][0] += dx / d * rep; force[u][1] += dy / d * rep
                 force[v][0] -= dx / d * rep; force[v][1] -= dy / d * rep
         for e in edges:
@@ -246,11 +246,11 @@ def _layout(nodes: list[dict], edges: list[dict], width: float = 1080, height: f
     if n <= 6:
         s_target = 210.0
     elif n <= 12:
-        s_target = 150.0
+        s_target = 165.0
     elif n <= 30:
-        s_target = 100.0
+        s_target = 135.0
     elif n <= 90:
-        s_target = 62.0
+        s_target = 72.0
     elif n <= 220:
         s_target = 50.0
     else:
@@ -340,8 +340,8 @@ def build_payload(store, seeds: list[str] | None = None, max_nodes: int = 900,
         names = names[:max_nodes]
 
     n = len(names)
-    base_r = 13.0 if n <= 40 else (9.5 if n <= 120 else (6.4 if n <= 300 else 4.8))
-    k_r = 5.2 if n <= 120 else (3.2 if n <= 300 else 2.0)
+    base_r = 12.0 if n <= 40 else (9.5 if n <= 120 else (6.4 if n <= 300 else 4.8))
+    k_r = 4.2 if n <= 120 else (3.2 if n <= 300 else 2.0)
 
     max_deg = max(deg.values(), default=1) or 1
     label_cut = 0
@@ -451,7 +451,7 @@ _HTML = """<!DOCTYPE html>
           border-radius:10px; overflow:hidden; background:#fff; }
   #stage { width:100%; height:100%; cursor:grab; }
   #stage.dragging { cursor:grabbing; }
-  .edge { stroke:#b9c3cf; stroke-width:1.3; fill:none; }
+  .edge { stroke:#ccd5df; stroke-width:1.2; fill:none; }
   .edge.strong { stroke:#93a4b7; }
   .edge.dashed { stroke-dasharray:6 5; }
   .edge.pending { stroke:#ccd6e0; stroke-dasharray:3 4; }
@@ -464,7 +464,7 @@ _HTML = """<!DOCTYPE html>
   .node.small text { font-size:10.5px; }
   .node.hidelbl text { opacity:0; }
   .node.hidelbl:hover text { opacity:1; }
-  .node.dim { opacity:.15; }
+  .node.dim { opacity:.38; }
   .node.hot circle { stroke:#26313d; stroke-width:2.5; }
   .node.hit circle { animation:pulse 1.2s ease-out 3; }
   @keyframes pulse { 0%{stroke-width:2} 50%{stroke-width:6;stroke:#E8833A} 100%{stroke-width:2} }
@@ -489,6 +489,7 @@ _HTML = """<!DOCTYPE html>
   #zoom button { width:32px; height:32px; border-radius:8px; border:1px solid #d6dee7;
                  background:#fff; font-size:15px; cursor:pointer; color:#3d4c5c; }
   #zoom button:hover { background:#f3f7fb; }
+  #zoom button.on { background:#e8f2ff; border-color:#8fbdea; color:#1f5fa8; }
   #panel { position:absolute; right:12px; top:56px; width:340px; max-height:76%;
            overflow:auto; background:rgba(255,255,255,.97); border:1px solid #e3e8ee;
            border-radius:10px; padding:12px; font-size:12.5px; display:none; line-height:1.55; }
@@ -520,7 +521,7 @@ _HTML = """<!DOCTYPE html>
     <div id="hits"></div>
   </div>
   <div id="legend">__LEGEND__</div>
-  <div id="zoom"><button id="zin">+</button><button id="zout">−</button><button id="zreset">⤢</button></div>
+  <div id="zoom"><button id="zin">+</button><button id="zout">−</button><button id="zreset">⤢</button><button id="ztxt" title="显示/隐藏关系名">Aa</button></div>
   <div id="meta">__META__</div>
   <div id="panel"></div>
   <div id="empty" style="display:none">这个库还没有入库的关系边。<br>先去「文献管理」跑一遍流水线，再回来看图。</div>
@@ -544,7 +545,7 @@ function el(tag, attrs, parent) {
   if (parent) parent.appendChild(x);
   return x;
 }
-const LABELS_ON = DATA.edges.length <= 40;
+let lblOn = DATA.edges.length <= 8;
 DATA.edges.forEach((e, i) => {
   const a = nodes[e.s], b = nodes[e.o];
   if (!a || !b) return;
@@ -557,20 +558,29 @@ DATA.edges.forEach((e, i) => {
   const ox = -(b.y-a.y)/len*9, oy = (b.x-a.x)/len*9;
   const t = el('text', {x:mx + ox, y:my + oy - 2, class:'elabel'}, gLabels);
   t.textContent = e.rel_label;
-  if (LABELS_ON) t.classList.add('show');
+  if (lblOn) t.classList.add('show');
   e._el = p; e._t = t;
 });
 const dense = DATA.nodes.length > 160;
 DATA.nodes.forEach(n => {
   const cls = 'node' + (dense && n.deg < __CUT__ ? ' hidelbl' : '') + (n.label.length > 8 ? ' small' : '');
   const g = el('g', {class:cls, 'data-id':n.id}, gNodes);
-  el('circle', {r:n.r, fill:n.color}, g);
+  const c = el('circle', {r:n.r, fill:n.color}, g);
   const t = el('text', {y:n.r + 12}, g);
-  t.textContent = n.label;
+  t.textContent = n.label.length > 11 ? n.label.slice(0, 10) + '…' : n.label;
+  el('title', {}, g).textContent = n.label;
   t.style.fontSize = (n.fs || 12) + 'px';
   nodeEls[n.id] = g;
   g.setAttribute('transform', `translate(${n.x} ${n.y})`);
   g.addEventListener('click', ev => { ev.stopPropagation(); focusNode(n.id); });
+  g.addEventListener('mouseenter', () => {
+    (adj[n.id] || []).forEach(e => e._t.classList.add('show'));
+    c.setAttribute('r', n.r + 2);
+  });
+  g.addEventListener('mouseleave', () => {
+    (adj[n.id] || []).forEach(e => { if (!lblOn) e._t.classList.remove('show'); });
+    c.setAttribute('r', n.r);
+  });
 });
 function apply() { vp.setAttribute('transform', `translate(${tx} ${ty}) scale(${scale})`); }
 function zoomAt(cx, cy, factor) {
@@ -587,6 +597,11 @@ svg.addEventListener('wheel', e => {
 document.getElementById('zin').onclick = () => zoomAt(W/2, H/2, 1.2);
 document.getElementById('zout').onclick = () => zoomAt(W/2, H/2, 0.83);
 document.getElementById('zreset').onclick = () => { scale = 1; tx = 0; ty = 0; apply(); clearFocus(); };
+document.getElementById('ztxt').onclick = () => {
+  lblOn = !lblOn;
+  document.getElementById('ztxt').classList.toggle('on', lblOn);
+  DATA.edges.forEach(e => e._t.classList.toggle('show', lblOn));
+};
 
 let drag = null;
 svg.addEventListener('mousedown', e => {
@@ -622,7 +637,7 @@ function redraw(ed) {
 }
 function clearFocus() {
   DATA.nodes.forEach(n => nodeEls[n.id].classList.remove('dim','hot','hit'));
-  DATA.edges.forEach(e => { e._el.classList.remove('hot'); e._t.classList.toggle('show', LABELS_ON); });
+  DATA.edges.forEach(e => { e._el.classList.remove('hot'); e._t.classList.toggle('show', lblOn); });
   panel.style.display = 'none';
   curAdj = [];
 }

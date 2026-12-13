@@ -124,8 +124,8 @@ def _layout_concentric(nodes: list[dict], width: float, height: float) -> dict:
     out_rings = [{"rx": round(r * _AX * s, 1), "ry": round(r * _AY * s, 1)} for r in rings]
     out_labels = []
     for lb in labels:
-        lx = lb["r"] * math.cos(lb["a"]) * _AX
-        ly = lb["r"] * math.sin(lb["a"]) * _AY
+        lx = (lb["r"] - 0.58) * math.cos(lb["a"]) * _AX
+        ly = (lb["r"] - 0.58) * math.sin(lb["a"]) * _AY
         if lb["r"] == rings[0]:
             # 最里面那圈的名字放到圈的正上方，别压住圆心那个主角
             out_labels.append({"text": lb["text"], "n": lb["n"], "color": lb["color"],

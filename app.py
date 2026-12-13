@@ -2253,7 +2253,10 @@ else:
                         st.caption(f"出自：{_where}")
                         if x["quote"]:
                             st.caption(f"它引的原话：“{x['quote'][:70]}”")
-                        st.caption(f"为什么不行：{x['why'].split('（')[0]}")
+                        _ws = re.split(r"主语类型|宾语类型|定义域|值域", x["why"])[0].strip("（ 　；")
+                        if _k == "type" or not _ws:
+                            _ws = _hint_of[_k]
+                        st.caption(f"为什么不行：{_ws}")
                         _b1, _b2, _b3 = st.columns([0.28, 0.28, 0.44])
                         with _b1:
                             if _k == "level":

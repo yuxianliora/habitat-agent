@@ -2247,39 +2247,47 @@ else:
                 st.markdown(f"**{_title}：{len(_sub)} 条**")
                 st.caption(_hint_of[_k])
                 for _n, x in enumerate(_sub[:8], 1):
-                    _cl, _cr = st.columns([0.68, 0.32])
-                    with _cl:
-                        _where = (x["doc"] or "（找不到出处）") + (f" · 第 {x['seq']} 段" if x["seq"] else "")
-                        st.markdown(f"{_n}. **{x['line']}**　｜　{_where}　｜　{x['why']}")
-                        st.caption(f"出处：{_full.get(x.get('doc_id'), '')}")
+                    with st.container(border=True):
+                        st.markdown(f"**{_n}. {x['line']}**")
+                        _where = (x["doc"] or "找不到出处") + (f"　·　第 {x['seq']} 段" if x["seq"] else "")
+                        st.caption(f"出自：{_where}")
                         if x["quote"]:
-                            st.caption(f"它引的原话：“{x['quote'][:80]}”")
-                    with _cr:
-                        if _k == "level":
-                            if st.button("补成「含糊」", key=f"one_{_k}_{x['cid']}", use_container_width=True):
-                                store.update_claim(x["cid"], evidence_level="L2")
-                                flush_store()
-                                _r["hard"] = audit.hard_audit(store)
-                                st.session_state["health"] = _r
-                                st.session_state["health_msg"] = "把这条的等级补成了「含糊」，其他地方一个字没动。"
-                                st.rerun()
-                        else:
-                            if st.button("作废这条", key=f"one_{_k}_{x['cid']}", use_container_width=True):
-                                store.set_claim_status(x["cid"], "rejected", "体检逐条：" + _why_of[_k])
-                                _ne = pipeline.rebuild_edges(store)
-                                flush_store()
-                                _r["hard"] = audit.hard_audit(store)
-                                st.session_state["health"] = _r
-                                st.session_state["health_msg"] = (
-                                    f"作废了这条：{x['line']}。图谱已按剩下的证据重建，"
-                                    f"现在一共 {_ne} 条边——去「知识图谱」刷新就能看到它没了。")
-                                st.rerun()
-                    if x["quote"] and x["chunk_id"]:
-                        with st.popover("看原文"):
-                            _p = cite.passage(store, x["chunk_id"], None, None, x["quote"])
-                            if _p.get("section") or _p.get("page"):
-                                st.caption(f"位置：{_p.get('section') or ''} 第 {_p.get('page') or '?'} 页")
-                            st.markdown(f"……{_p['before']}**{_p['hit'] or '（原文里找不到这句）'}**{_p['after']}……")
+                            st.caption(f"它引的原话：“{x['quote'][:70]}”")
+                        st.caption(f"为什么不行：{x['why'].split('（')[0]}")
+                        _b1, _b2, _b3 = st.columns([0.28, 0.28, 0.44])
+                        with _b1:
+                            if _k == "level":
+                                if st.button("补成「含糊」", key=f"one_{_k}_{x['cid']}",
+                                             use_container_width=True):
+                                    store.update_claim(x["cid"], evidence_level="L2")
+                                    flush_store()
+                                    _r["hard"] = audit.hard_audit(store)
+                                    st.session_state["health"] = _r
+                                    st.session_state["health_msg"] = "把这条的等级补成了「含糊」，其他地方一个字没动。"
+                                    st.rerun()
+                            else:
+                                if st.button("作废这条", key=f"one_{_k}_{x['cid']}",
+                                             use_container_width=True):
+                                    store.set_claim_status(x["cid"], "rejected", "体检逐条：" + _why_of[_k])
+                                    _ne = pipeline.rebuild_edges(store)
+                                    flush_store()
+                                    _r["hard"] = audit.hard_audit(store)
+                                    st.session_state["health"] = _r
+                                    st.session_state["health_msg"] = (
+                                        f"作废了这条：{x['line']}。图谱已按剩下的证据重建，"
+                                        f"现在一共 {_ne} 条边——去「知识图谱」刷新就能看到它没了。")
+                                    st.rerun()
+                        with _b2:
+                            if x["chunk_id"]:
+                                with st.popover("看这段原文"):
+                                    _p = cite.passage(store, x["chunk_id"], None, None, x["quote"])
+                                    if _p.get("section") or _p.get("page"):
+                                        st.caption(f"位置：{_p.get('section') or ''} 第 {_p.get('page') or '?'} 页")
+                                    st.markdown(f"……{_p['before']}**{_p['hit'] or '（原文里找不到这句）'}**{_p['after']}……")
+                        with _b3:
+                            _fulltxt = _full.get(x.get("doc_id"), "")
+                            if _fulltxt:
+                                st.caption(f"出处：{_fulltxt}")
                 if len(_sub) > 8:
                     st.caption(f"还有 {len(_sub) - 8} 条同类没逐条列出，用下面「一键整改」一次处理完。")
         elif _h["n_claim"]:

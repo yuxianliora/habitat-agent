@@ -1731,6 +1731,49 @@ elif page == "问图谱":
         st.session_state.pop("qa_pending", None)
         st.rerun()
 
+    def _run_report(survey_row, label):
+        store.add_survey(survey_row)
+        run_id = pipeline.new_run_id()
+        rpt = report.assemble(store, survey_row, client, run_id,
+                             proposed=list(st.session_state.get("qa_proposed") or []))
+        report.save_report(rpt["markdown"], run_id)
+        flush_store()
+        hist.append({"kind": "report", "patch": label, "rpt": rpt})
+
+    def _ingest_file(f):
+        """读一张监测数据表：一块地直接出报告，多块地先列编号等用户挑。"""
+        try:
+            path = config.DATA_DIR / f.name
+            path.write_bytes(f.getbuffer())
+            surveys, errs = survey_mod.load_survey_csv(path)
+            if errs:
+                hist.append({"kind": "msg", "text": "**这张表有几处不合格，先改一下：**\n\n"
+                                                   + "\n".join("- " + e for e in errs[:10])})
+            elif not surveys:
+                hist.append({"kind": "msg", "text": "表里没读到任何斑块。"})
+            elif len(surveys) == 1:
+                s = surveys[0]
+                _run_report(s, s["patch_id"])
+            else:
+                st.session_state["qa_pending"] = surveys
+                ids = "、".join(s["patch_id"] for s in surveys)
+                hist.append({"kind": "msg", "text": f"这张表里有 {len(surveys)} 块地：{ids}。\n\n"
+                                                   f"回一句编号（比如 {surveys[0]['patch_id']}），"
+                                                   f"我就出那块地的报告。"})
+        except Exception as ex:
+            hist.append({"kind": "msg", "text": f"出报告时出错：{type(ex).__name__}: {ex}"})
+
+    # 不会拖拽也行：点按钮选文件，选完直接出报告
+    _up = st.file_uploader("监测数据表：拖进下面的输入框，或点这里选文件（选完直接出报告）",
+                           type=["csv"], key="qa_up", disabled=not MODEL_OK)
+    if _up is not None:
+        _sig = f"{_up.name}:{_up.size}"
+        if st.session_state.get("qa_up_sig") != _sig:
+            st.session_state["qa_up_sig"] = _sig
+            with st.spinner("正在读表、出报告……"):
+                _ingest_file(_up)
+            st.rerun()
+
     if not hist:
         st.markdown("**不知道问什么？点一个试试：**")
         cols = st.columns(2)
@@ -1854,15 +1897,6 @@ elif page == "问图谱":
                         st.caption("这次回答用到的图谱部分（点节点能看它连到谁）：")
                         st_html(graph_view.render_html(sub, height=360), height=380, scrolling=False)
 
-    def _run_report(survey_row, label):
-        store.add_survey(survey_row)
-        run_id = pipeline.new_run_id()
-        rpt = report.assemble(store, survey_row, client, run_id,
-                             proposed=list(st.session_state.get("qa_proposed") or []))
-        report.save_report(rpt["markdown"], run_id)
-        flush_store()
-        hist.append({"kind": "report", "patch": label, "rpt": rpt})
-
     if not MODEL_OK:
         st.warning("要调模型：先在左侧填你自己的 API Key，否则问不了、也出不了报告。")
 
@@ -1885,27 +1919,8 @@ elif page == "问图谱":
         files = list(getattr(inp, "files", None) or [])
         handled = False
         if files:
-            f = files[0]
             with st.spinner("正在读表、出报告……"):
-                try:
-                    path = config.DATA_DIR / f.name
-                    path.write_bytes(f.getbuffer())
-                    surveys, errs = survey_mod.load_survey_csv(path)
-                    if errs:
-                        hist.append({"kind": "msg", "text": "**这张表有几处不合格，先改一下：**\n\n"
-                                                           + "\n".join("- " + e for e in errs[:10])})
-                    elif not surveys:
-                        hist.append({"kind": "msg", "text": "表里没读到任何斑块。"})
-                    elif len(surveys) == 1:
-                        s = surveys[0]
-                        _run_report(s, s["patch_id"])
-                    else:
-                        st.session_state["qa_pending"] = surveys
-                        ids = "、".join(s["patch_id"] for s in surveys)
-                        hist.append({"kind": "msg", "text": f"这张表里有 {len(surveys)} 块地：{ids}。\n\n"
-                                                           f"回一句编号（比如 {surveys[0]['patch_id']}），我就出那块地的报告。"})
-                except Exception as ex:
-                    hist.append({"kind": "msg", "text": f"出报告时出错：{type(ex).__name__}: {ex}"})
+                _ingest_file(files[0])
             handled = True
         if not handled and text:
             pool = st.session_state.get("qa_pending") or []

@@ -2165,8 +2165,9 @@ else:
             _doclab[_d["doc_id"]] = "《" + _t[:32] + "》"
             try:
                 _ci = cite.doc_cite(store, _d["doc_id"])
-                _au = (_ci.get("authors") or "").replace(";", ",")
-                _au = "、".join([x.strip() for x in _au.split(",") if x.strip()][:3])
+                _au = (_ci.get("authors") or "")
+                _au = [x.strip() for x in re.split(r"[,;、]", _au) if x.strip()]
+                _au = "、".join(_au[:3]) + ("等" if len(_au) > 3 else "")
                 _nm = _ci.get("venue") or ""
                 _yr = _ci.get("year") or ""
                 _bits = [x for x in [_au, _t[:40], _nm, str(_yr) if _yr else ""] if x]
@@ -2234,13 +2235,17 @@ else:
                        ("num", "③ 数字跟原文对不上"),
                        ("type", "④ 主语和谓语搭不上"),
                        ("level", "⑤ 等级空着（统计和报告里会被漏掉）")]
+            _hint_of = {"quote": "这句话在原文里一个字也搜不到，等于编的",
+                        "judge": "裁判拿着原文读完，说原文不支持这句",
+                        "num": "它抄的数字，原文里不是这个数",
+                        "type": "「封山育林」不能「分布于」某地——类型串了",
+                        "level": "没盖「很稳／含糊／废」的章，统计时会被漏掉"}
             for _k, _title in _groups:
                 _sub = [x for x in _prob_items if x["kind"] == _k]
                 if not _sub:
                     continue
-                st.markdown(f"**{_title}：{len(_sub)} 条**　"
-                            f"<span style='color:#8a6d3b'>为什么不行：{_why_of[_k]}</span>",
-                            unsafe_allow_html=True)
+                st.markdown(f"**{_title}：{len(_sub)} 条**")
+                st.caption(_hint_of[_k])
                 for _n, x in enumerate(_sub[:8], 1):
                     _cl, _cr = st.columns([0.68, 0.32])
                     with _cl:
@@ -2270,7 +2275,7 @@ else:
                                     f"现在一共 {_ne} 条边——去「知识图谱」刷新就能看到它没了。")
                                 st.rerun()
                     if x["quote"] and x["chunk_id"]:
-                        with st.popover("看它那段原文长什么样"):
+                        with st.popover("看原文"):
                             _p = cite.passage(store, x["chunk_id"], None, None, x["quote"])
                             if _p.get("section") or _p.get("page"):
                                 st.caption(f"位置：{_p.get('section') or ''} 第 {_p.get('page') or '?'} 页")

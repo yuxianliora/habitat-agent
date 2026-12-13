@@ -470,7 +470,7 @@ def zh_flush() -> None:
     if not todo or not st.session_state.get("zh_auto", True):
         st.session_state["zh_todo"] = []
         return
-    batch = todo[:25]
+    batch = todo[:10]
     st.session_state["zh_todo"] = todo[25:]
     tries = st.session_state.setdefault("zh_try", {})
     with st.spinner(f"正在把这一页的 {len(batch)} 句英文翻成中文（一次调用，翻过就记住）……"):
@@ -1497,7 +1497,23 @@ elif page == "图谱审核":
     if not claims:
         st.success("没有待确认的证据。")
     _LV = {"L1": "很稳", "L2": "含糊", "reject": "废"}
-    for c in claims[:80]:
+    _SIZE = 20
+    _pg = int(st.session_state.get("rv_page", 0) or 0)
+    _maxpg = max((len(claims) - 1) // _SIZE, 0) if claims else 0
+    _pg = max(0, min(_pg, _maxpg))
+    st.session_state["rv_page"] = _pg
+    _batch = claims[_pg * _SIZE:(_pg + 1) * _SIZE]
+    if claims:
+        st.caption(f"共 {len(claims)} 条待审，这一页是第 {_pg * _SIZE + 1}–{_pg * _SIZE + len(_batch)} 条。"
+                   "一页 20 条，好让第二个模型一条一条读得过来，页面不至于卡死。")
+        _p1, _p2, _p3 = st.columns([1, 1, 4])
+        if _p1.button("← 上一批", disabled=_pg == 0, key="rv_prev"):
+            st.session_state["rv_page"] = _pg - 1
+            st.rerun()
+        if _p2.button("下一批 →", disabled=_pg >= _maxpg, key="rv_next"):
+            st.session_state["rv_page"] = _pg + 1
+            st.rerun()
+    for c in _batch:
         title = f"{c['s_name']} —{ontology.REL_LABEL.get(c['rel'], c['rel'])}→ {c['o_name']}"
         _st = STATUS_TEXT.get(c["review_status"], c["review_status"])
         _lvw = _LV.get(c.get("evidence_level"), c.get("evidence_level") or "")

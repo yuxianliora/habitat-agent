@@ -526,12 +526,14 @@ st.sidebar.checkbox("英文自动翻成中文（整站生效；翻过的记住�
                     value=True, key="zh_auto")
 if st.session_state.get("page") == "决策报告":
     st.session_state["page"] = "问图谱"
-_PAGES = ["文献管理", "图谱审核", "知识图谱", "问图谱", "一键体检"]
+_PAGES = ["文献管理", "体检与审核", "知识图谱", "问图谱"]
 _qp = None
 try:
     _qp = st.query_params.get("p")
 except Exception:
     _qp = None
+if _qp in ("图谱审核", "一键体检"):
+    _qp = "体检与审核"
 if _qp in _PAGES and not st.session_state.get("_qp_done"):
     st.session_state["page"] = _qp
 st.session_state["_qp_done"] = True
@@ -569,6 +571,179 @@ with st.sidebar.expander("哪些操作花钱？（只有调模型才花钱）"):
     st.caption(f"自应用启动以来：调用 {_usage['calls']} 次，"
                f"输入 {_usage['prompt_tokens']} + 输出 {_usage['completion_tokens']} token。"
                "应用重启后清零。")
+
+
+def _render_audit():
+    """原来「图谱审核」页的全部内容：确认、作废、改值、说法矛盾重判。
+
+    现在挂在「体检与审核」页最底下，不用再切页。"""
+    st.header("证据审核与说法矛盾裁决")
+    st.caption("确认 = 这条我认；作废 = 这条不成立，从图谱和统计里去掉（文献和原文都保留，随时点「确认」能恢复）。"
+               "只有「很稳」的证据会自动画进图谱；"
+               "「含糊」的，就算你点了确认，也不会被当成定论。")
+    level_help()
+
+    with st.expander("说法矛盾太多？先按地点层级重判一次（不会改动原文和证据等级）"):
+        st.caption(
+            "老规则把“分布于霸王岭 / 海南热带雨林国家公园 / 白沙”当成三条互相矛盾的结论。"
+            "其实霸王岭就在国家公园里、跨白沙和昌江，是同一个地方的三种粒度。"
+            "这个按钮会把历史说法矛盾退回待确认，按上下位关系重判：互为上下级的合并成一条边，"
+            "同级的（例如低地雨林与山地雨林）仍然保留为说法矛盾，交给你裁决。")
+        if st.button("按层级重判历史矛盾并重建关系边"):
+            r = pipeline.reassess_conflicts(store)
+            flush_store()
+            st.success(f"重判完成：退回 {r['released']} 条，仍判定说法矛盾 {r['conflict']} 条，"
+                       f"本次入库 {r['committed']} 条，当前关系边 {r['edges']} 条")
+            st.rerun()
+
+    _cross_llm = llm_mod.get_cross_llm() if CROSS_OK else None
+    if "nli_cache" not in st.session_state:
+        st.session_state["nli_cache"] = {}
+    _nli_cache = st.session_state["nli_cache"]
+    if _cross_llm is None:
+        st.warning("第二个模型没配：现在只能验“原句在不在原文”，验不了“意思有没有被改”。"
+                   "要去左侧「② 第二个模型」填一个和主模型不同的 key。")
+    claims = store.list_claims(status="pending") + store.list_claims(status="conflict")
+    STATUS_TEXT = {"pending": "待确认", "conflict": "说法打架",
+                   "expert_approved": "已确认", "expert_rejected": "已作废"}
+    if not claims:
+        st.success("没有待确认的证据。")
+    _LV = {"L1": "很稳", "L2": "含糊", "reject": "废"}
+    _SIZE = 20
+    _pg = int(st.session_state.get("rv_page", 0) or 0)
+    _maxpg = max((len(claims) - 1) // _SIZE, 0) if claims else 0
+    _pg = max(0, min(_pg, _maxpg))
+    st.session_state["rv_page"] = _pg
+    _batch = claims[_pg * _SIZE:(_pg + 1) * _SIZE]
+    if claims:
+        st.caption(f"共 {len(claims)} 条待审，这一页是第 {_pg * _SIZE + 1}–{_pg * _SIZE + len(_batch)} 条。"
+                   "一页 20 条，好让第二个模型一条一条读得过来，页面不至于卡死。")
+        _p1, _p2, _p3 = st.columns([1, 1, 4])
+        if _p1.button("← 上一批", disabled=_pg == 0, key="rv_prev"):
+            st.session_state["rv_page"] = _pg - 1
+            st.rerun()
+        if _p2.button("下一批 →", disabled=_pg >= _maxpg, key="rv_next"):
+            st.session_state["rv_page"] = _pg + 1
+            st.rerun()
+    for c in _batch:
+        title = f"{c['s_name']} —{ontology.REL_LABEL.get(c['rel'], c['rel'])}→ {c['o_name']}"
+        _st = STATUS_TEXT.get(c["review_status"], c["review_status"])
+        _lvw = _LV.get(c.get("evidence_level"), c.get("evidence_level") or "")
+        with st.expander(f"{title}　机器把握 {c['confidence']}　{_lvw}　{_st}"):
+            lit = store.get_literature(c.get("doc_id", "")) or {}
+            _ttl = lit.get("title") or "未知"
+            st.markdown(f"**来源**：{_ttl}　第 {c.get('page')} 页")
+            _tzh = zh_text(_ttl)
+            if _tzh:
+                st.caption("文献名中文：" + _tzh)
+            st.markdown(f"**原文**：「{c.get('quote')}」")
+            _qzh = zh_text(c.get("quote"))
+            if _qzh:
+                st.info("中文：" + _qzh)
+
+            # ---------------- 检验一：这条断言靠不靠得住 ----------------
+            _ck = check_claim.check_claim(store, c, llm=_cross_llm, cache=_nli_cache)
+            _v = _ck["verdict"]
+            _vicon = {"可入库": "🟢", "参考": "🟡", "打回": "🔴", "待人工": "⚪"}.get(_v, "⚪")
+            st.markdown(f"**检验结果：{_vicon} {_v}**"
+                        + (f"　理由：{'；'.join(_ck['reasons'])}" if _ck["reasons"] else ""))
+            if _cross_llm is not None and _ck["nli_note"]:
+                st.caption(f"第二个模型读过这句：{_ck['nli_note']}")
+
+            _ca, _cb = st.columns([3, 2])
+            with _ca:
+                if _ck["span"]["ok"] is True:
+                    st.markdown(f"✅ 原句逐字一致｜{_ck['span']['where']}｜"
+                                f"字符 {_ck['span']['start']}–{_ck['span']['end']}")
+                elif _ck["span"]["ok"] is False:
+                    st.markdown(f"🔴 {_ck['span']['note']}")
+                else:
+                    st.markdown(f"⚪ {_ck['span']['note']}")
+                st.caption(f"说法强度：{_ck['strength']['note']}")
+                if _ck["strength"]["flag"]:
+                    st.markdown(f"🟡 {_ck['strength']['flag']}")
+                st.caption(f"能不能用在这块地：{_ck['place']['note']}")
+                if _ck["names"]:
+                    st.caption("本库里写法相近（可能同一个东西）："
+                               + "、".join(f"{x['name']}（相似 {x['score']}）" for x in _ck["names"][:3]))
+                if _ck["conflicts"]:
+                    st.caption("库里还有相反说法："
+                               + "、".join(str(x["o"]) for x in _ck["conflicts"]))
+            with _cb:
+                if _ck["span"]["text"]:
+                    with st.expander("看原文（这句已涂黄）"):
+                        st_html(check_claim.quote_html(_ck["span"]), height=280, scrolling=True)
+
+            if c.get("reject_reason"):
+                st.warning(c["reject_reason"])
+            c1, c2 = st.columns(2)
+            if c1.button("确认", key=f"ok_{c['claim_id']}"):
+                store.set_claim_status(c["claim_id"], "expert_approved")
+                store.add_expert_edit({"claim_id": c["claim_id"], "action": "approve",
+                                       "reviewer": "课题组成员", "reason": "人工复核通过"})
+                pipeline.rebuild_edges(store)
+                flush_store()
+                st.rerun()
+            if c2.button("作废", key=f"no_{c['claim_id']}"):
+                store.set_claim_status(c["claim_id"], "expert_rejected", "专家作废")
+                store.add_expert_edit({"claim_id": c["claim_id"], "action": "reject",
+                                       "reviewer": "课题组成员", "old_value": c["o_name"],
+                                       "reason": "专家作废"})
+                flush_store()
+                st.rerun()
+
+            with st.form(key=f"ovr_{c['claim_id']}"):
+                st.caption("改值：模型抽错了就自己改，改完自动采纳并留痕")
+                os_, orel, oo = st.columns(3)
+                n_s = os_.text_input("主语", value=c["s_name"], key=f"ns_{c['claim_id']}")
+                n_rel = orel.selectbox("关系", list(ontology.RELATIONS),
+                                       index=list(ontology.RELATIONS).index(c["rel"])
+                                       if c["rel"] in ontology.RELATIONS else 0,
+                                       format_func=lambda k: ontology.REL_LABEL.get(k, k),
+                                       key=f"nr_{c['claim_id']}")
+                n_o = oo.text_input("宾语", value=c["o_name"], key=f"no2_{c['claim_id']}")
+                reason = st.text_input("改值理由（必填）", key=f"rs_{c['claim_id']}")
+                if st.form_submit_button("改并采纳"):
+                    try:
+                        expert.override_claim(store, c["claim_id"], n_s, n_rel, n_o, reason)
+                        st.success("已改值并采纳，关系边已重建")
+                        st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
+
+    st.divider()
+    st.subheader("说法矛盾裁决：数值区间先做一次机器判断")
+    conflicts = store.list_claims(status="conflict")
+    notes = expert.conflict_notes(conflicts)
+    if not notes:
+        st.caption("当前没有单值关系的说法矛盾。")
+    for n in notes:
+        st.markdown(f"**{n['subject']} —{n['rel_label']}→** 共有 {len(n['claims'])} 条取值")
+        for p in n["pairs"]:
+            st.markdown(f"- 「{p['a']}」 vs 「{p['b']}」：{p['verdict']}，{p['note']}")
+        for cl in n["claims"]:
+            st.caption(f"　证据 {cl['claim_id']}　取值 {cl['object']}　置信度 {cl['confidence']}")
+
+    st.divider()
+    st.subheader("知识层关系边")
+    edges = store.list_edges()
+    if not edges:
+        st.info("还没有被确认的关系。跑完流水线后这里会显示。")
+    for e in edges[:100]:
+        st.markdown(f"- {e['s_name']} —{ontology.REL_LABEL.get(e['rel'], e['rel'])}→ {e['o_name']}"
+                    f"　置信度 {round(float(e['confidence']), 2)}　证据 {len(e.get('claim_ids', []))} 条")
+
+    st.divider()
+    st.subheader("专家修改留痕")
+    edits = store.list_expert_edits()
+    if not edits:
+        st.caption("暂无")
+    for ed in edits[:40]:
+        st.markdown(f"- `{ed['ts']}` {ed['action']}　证据 {ed['claim_id']}　"
+                    f"{ed.get('reason') or ''}　操作人 {ed.get('reviewer')}")
+
+
+# ================================================================== 图谱可视化
 
 
 # ================================================================== 第一页
@@ -1477,174 +1652,6 @@ if page == "文献管理":
 
 
 # ================================================================== 第二页
-elif page == "图谱审核":
-    st.header("证据审核与说法矛盾裁决")
-    st.caption("确认 = 这条我认；作废 = 这条是假的，永久丢掉并留记录。"
-               "只有「很稳」的证据会自动画进图谱；"
-               "「含糊」的，就算你点了确认，也不会被当成定论。")
-    level_help()
-
-    with st.expander("说法矛盾太多？先按地点层级重判一次（不会改动原文和证据等级）"):
-        st.caption(
-            "老规则把“分布于霸王岭 / 海南热带雨林国家公园 / 白沙”当成三条互相矛盾的结论。"
-            "其实霸王岭就在国家公园里、跨白沙和昌江，是同一个地方的三种粒度。"
-            "这个按钮会把历史说法矛盾退回待确认，按上下位关系重判：互为上下级的合并成一条边，"
-            "同级的（例如低地雨林与山地雨林）仍然保留为说法矛盾，交给你裁决。")
-        if st.button("按层级重判历史矛盾并重建关系边"):
-            r = pipeline.reassess_conflicts(store)
-            flush_store()
-            st.success(f"重判完成：退回 {r['released']} 条，仍判定说法矛盾 {r['conflict']} 条，"
-                       f"本次入库 {r['committed']} 条，当前关系边 {r['edges']} 条")
-            st.rerun()
-
-    _cross_llm = llm_mod.get_cross_llm() if CROSS_OK else None
-    if "nli_cache" not in st.session_state:
-        st.session_state["nli_cache"] = {}
-    _nli_cache = st.session_state["nli_cache"]
-    if _cross_llm is None:
-        st.warning("第二个模型没配：现在只能验“原句在不在原文”，验不了“意思有没有被改”。"
-                   "要去左侧「② 第二个模型」填一个和主模型不同的 key。")
-    claims = store.list_claims(status="pending") + store.list_claims(status="conflict")
-    STATUS_TEXT = {"pending": "待确认", "conflict": "说法打架",
-                   "expert_approved": "已确认", "expert_rejected": "已作废"}
-    if not claims:
-        st.success("没有待确认的证据。")
-    _LV = {"L1": "很稳", "L2": "含糊", "reject": "废"}
-    _SIZE = 20
-    _pg = int(st.session_state.get("rv_page", 0) or 0)
-    _maxpg = max((len(claims) - 1) // _SIZE, 0) if claims else 0
-    _pg = max(0, min(_pg, _maxpg))
-    st.session_state["rv_page"] = _pg
-    _batch = claims[_pg * _SIZE:(_pg + 1) * _SIZE]
-    if claims:
-        st.caption(f"共 {len(claims)} 条待审，这一页是第 {_pg * _SIZE + 1}–{_pg * _SIZE + len(_batch)} 条。"
-                   "一页 20 条，好让第二个模型一条一条读得过来，页面不至于卡死。")
-        _p1, _p2, _p3 = st.columns([1, 1, 4])
-        if _p1.button("← 上一批", disabled=_pg == 0, key="rv_prev"):
-            st.session_state["rv_page"] = _pg - 1
-            st.rerun()
-        if _p2.button("下一批 →", disabled=_pg >= _maxpg, key="rv_next"):
-            st.session_state["rv_page"] = _pg + 1
-            st.rerun()
-    for c in _batch:
-        title = f"{c['s_name']} —{ontology.REL_LABEL.get(c['rel'], c['rel'])}→ {c['o_name']}"
-        _st = STATUS_TEXT.get(c["review_status"], c["review_status"])
-        _lvw = _LV.get(c.get("evidence_level"), c.get("evidence_level") or "")
-        with st.expander(f"{title}　机器把握 {c['confidence']}　{_lvw}　{_st}"):
-            lit = store.get_literature(c.get("doc_id", "")) or {}
-            _ttl = lit.get("title") or "未知"
-            st.markdown(f"**来源**：{_ttl}　第 {c.get('page')} 页")
-            _tzh = zh_text(_ttl)
-            if _tzh:
-                st.caption("文献名中文：" + _tzh)
-            st.markdown(f"**原文**：「{c.get('quote')}」")
-            _qzh = zh_text(c.get("quote"))
-            if _qzh:
-                st.info("中文：" + _qzh)
-
-            # ---------------- 检验一：这条断言靠不靠得住 ----------------
-            _ck = check_claim.check_claim(store, c, llm=_cross_llm, cache=_nli_cache)
-            _v = _ck["verdict"]
-            _vicon = {"可入库": "🟢", "参考": "🟡", "打回": "🔴", "待人工": "⚪"}.get(_v, "⚪")
-            st.markdown(f"**检验结果：{_vicon} {_v}**"
-                        + (f"　理由：{'；'.join(_ck['reasons'])}" if _ck["reasons"] else ""))
-            if _cross_llm is not None and _ck["nli_note"]:
-                st.caption(f"第二个模型读过这句：{_ck['nli_note']}")
-
-            _ca, _cb = st.columns([3, 2])
-            with _ca:
-                if _ck["span"]["ok"] is True:
-                    st.markdown(f"✅ 原句逐字一致｜{_ck['span']['where']}｜"
-                                f"字符 {_ck['span']['start']}–{_ck['span']['end']}")
-                elif _ck["span"]["ok"] is False:
-                    st.markdown(f"🔴 {_ck['span']['note']}")
-                else:
-                    st.markdown(f"⚪ {_ck['span']['note']}")
-                st.caption(f"说法强度：{_ck['strength']['note']}")
-                if _ck["strength"]["flag"]:
-                    st.markdown(f"🟡 {_ck['strength']['flag']}")
-                st.caption(f"能不能用在这块地：{_ck['place']['note']}")
-                if _ck["names"]:
-                    st.caption("本库里写法相近（可能同一个东西）："
-                               + "、".join(f"{x['name']}（相似 {x['score']}）" for x in _ck["names"][:3]))
-                if _ck["conflicts"]:
-                    st.caption("库里还有相反说法："
-                               + "、".join(str(x["o"]) for x in _ck["conflicts"]))
-            with _cb:
-                if _ck["span"]["text"]:
-                    with st.expander("看原文（这句已涂黄）"):
-                        st_html(check_claim.quote_html(_ck["span"]), height=280, scrolling=True)
-
-            if c.get("reject_reason"):
-                st.warning(c["reject_reason"])
-            c1, c2 = st.columns(2)
-            if c1.button("确认", key=f"ok_{c['claim_id']}"):
-                store.set_claim_status(c["claim_id"], "expert_approved")
-                store.add_expert_edit({"claim_id": c["claim_id"], "action": "approve",
-                                       "reviewer": "课题组成员", "reason": "人工复核通过"})
-                pipeline.rebuild_edges(store)
-                flush_store()
-                st.rerun()
-            if c2.button("作废", key=f"no_{c['claim_id']}"):
-                store.set_claim_status(c["claim_id"], "expert_rejected", "专家作废")
-                store.add_expert_edit({"claim_id": c["claim_id"], "action": "reject",
-                                       "reviewer": "课题组成员", "old_value": c["o_name"],
-                                       "reason": "专家作废"})
-                flush_store()
-                st.rerun()
-
-            with st.form(key=f"ovr_{c['claim_id']}"):
-                st.caption("改值：模型抽错了就自己改，改完自动采纳并留痕")
-                os_, orel, oo = st.columns(3)
-                n_s = os_.text_input("主语", value=c["s_name"], key=f"ns_{c['claim_id']}")
-                n_rel = orel.selectbox("关系", list(ontology.RELATIONS),
-                                       index=list(ontology.RELATIONS).index(c["rel"])
-                                       if c["rel"] in ontology.RELATIONS else 0,
-                                       format_func=lambda k: ontology.REL_LABEL.get(k, k),
-                                       key=f"nr_{c['claim_id']}")
-                n_o = oo.text_input("宾语", value=c["o_name"], key=f"no2_{c['claim_id']}")
-                reason = st.text_input("改值理由（必填）", key=f"rs_{c['claim_id']}")
-                if st.form_submit_button("改并采纳"):
-                    try:
-                        expert.override_claim(store, c["claim_id"], n_s, n_rel, n_o, reason)
-                        st.success("已改值并采纳，关系边已重建")
-                        st.rerun()
-                    except ValueError as exc:
-                        st.error(str(exc))
-
-    st.divider()
-    st.subheader("说法矛盾裁决：数值区间先做一次机器判断")
-    conflicts = store.list_claims(status="conflict")
-    notes = expert.conflict_notes(conflicts)
-    if not notes:
-        st.caption("当前没有单值关系的说法矛盾。")
-    for n in notes:
-        st.markdown(f"**{n['subject']} —{n['rel_label']}→** 共有 {len(n['claims'])} 条取值")
-        for p in n["pairs"]:
-            st.markdown(f"- 「{p['a']}」 vs 「{p['b']}」：{p['verdict']}，{p['note']}")
-        for cl in n["claims"]:
-            st.caption(f"　证据 {cl['claim_id']}　取值 {cl['object']}　置信度 {cl['confidence']}")
-
-    st.divider()
-    st.subheader("知识层关系边")
-    edges = store.list_edges()
-    if not edges:
-        st.info("还没有被确认的关系。跑完流水线后这里会显示。")
-    for e in edges[:100]:
-        st.markdown(f"- {e['s_name']} —{ontology.REL_LABEL.get(e['rel'], e['rel'])}→ {e['o_name']}"
-                    f"　置信度 {round(float(e['confidence']), 2)}　证据 {len(e.get('claim_ids', []))} 条")
-
-    st.divider()
-    st.subheader("专家修改留痕")
-    edits = store.list_expert_edits()
-    if not edits:
-        st.caption("暂无")
-    for ed in edits[:40]:
-        st.markdown(f"- `{ed['ts']}` {ed['action']}　证据 {ed['claim_id']}　"
-                    f"{ed.get('reason') or ''}　操作人 {ed.get('reviewer')}")
-
-
-# ================================================================== 图谱可视化
 elif page == "知识图谱":
     st.header("知识图谱（全量）")
     st.caption("这张图就是智能体的知识储备量：每跑一篇文献、每确认一条证据，这里就多一个点、多一条线。"
@@ -1687,7 +1694,7 @@ elif page == "知识图谱":
                    "所以两篇加起来可能比总数多。")
 
     if not payload["nodes"]:
-        st.info("还没有入库的关系。先去「文献管理」跑流水线，或在「图谱审核」里确认证据。")
+        st.info("还没有入库的关系。先去「文献管理」跑流水线，或在本页最底下确认证据。")
     else:
         st.caption("拖空白处平移，滚轮缩放，点节点看它连着谁、依据哪句话；右上角 ↺ 一键复原；左上搜索框输入名字回车会自动跳过去。")
         st_html(graph_view.render_html(payload, height=960), height=980, scrolling=False)
@@ -1980,20 +1987,13 @@ elif page == "问图谱":
 
 
 # ================================================================== 第四页
-else:
-    st.header("一键体检")
+elif page in ("体检与审核", "一键体检", "图谱审核"):
+    st.header("体检与审核")
+    st.caption("一页做完：先点体检看整张图靠不靠得住，卡片上直接作废/保留；最底下顺手把待确认证据一条条审掉。")
     st.markdown(
-        "**这页只回答一句话：你图谱里每条关系，论文里到底说没说。**\n\n"
-        "拿库里真实的一条当例子——`栖息地破碎化 —威胁→ 海南长臂猿`，机器对这句话挨个问六个问题：\n"
-        "1. **原话论文里真有吗**：拿去原文一个字一个字地搜，搜不到就是编的；\n"
-        "2. **主语和谓语搭得上吗**：「封山育林」是一种做法，它不能「分布于」某个地方；\n"
-        "3. **每条都盖章了吗**：每条要盖「很稳／含糊／废」三个章之一，没盖章的在统计和报告里会被漏掉；\n"
-        "4. **换个模型重读也读到吗**：另一个人不看答案自己重读，两边都读到的才算稳；\n"
-        "5. **该读的有没有漏**：反过来查漏；\n"
-        "6. **有没有把原文读反**：原文明确说“不支持”的，就是读反了，必须删。\n\n"
-        "**你只用做两件事**：先看灯（🟢 合格、🟡 有小毛病、🔴 现在别拿去用）→ "
-        "红灯里凡是写着“一键”的，点最下面「一键整改」，机器自己把假的作废、把空的补齐，点完再体检一次。"
-        "机器改不动的三项（第 4、5 项和裁判），下面写清楚该去哪点。")
+        "**在查什么**：图谱里每条关系，论文里到底说没说——原话搜得到、主语谓语搭得上、盖了等级章、换个模型重读也读到、没漏、没读反。\n\n"
+        "**你只用做一件事**：点「开始体检」，然后逐条看卡片，按钮就在卡片上。")
+
 
     st.divider()
     st.markdown("### 第一步：先扫一眼整张图")
@@ -2031,11 +2031,7 @@ else:
 
     st.divider()
     st.markdown("### 第二步：正式体检（点一次，机器跑完）")
-    st.caption("机器依次做四件事，不用你决定顺序，也不用你翻原文："
-               "① 把全库每条证据的原话回原文逐字搜；② 让第二个模型不看答案独立重读前几篇，"
-               "看它读到的是不是同一批结论；③ 拿几道故意改错的假题先考它，抓不住就没资格判真条目；"
-               "④ 考官格了，才让它拿原文逐条判真条目。"
-               "全程约两分钟、三毛钱以内，花的是你自己的 key。")
+    st.caption("点一次，机器自己核原文、换模型重读、先考裁判再判条目。约两分钟、几毛钱，花你自己的 key。")
     if not CROSS_OK:
         st.warning("侧栏「② 第二个模型」还没填 key，第 2–4 件做不了。填一个**跟主模型不同**的（"
                    "现在填的是 DeepSeek，换成豆包方舟那串），再点体检。")
@@ -2088,12 +2084,12 @@ else:
                       _grade(_h["num_rate"], 0.99, 0.95) if (_h["n_num_ok"] + _h["n_num_bad"]) else "good", "99%",
                       "原话里的数字（比如 52%、780 米），原文里也是这个数",
                       "数字被顺手改了，结论直接错，而且看不出来",
-                      "下面会点名叫出哪几条，去「图谱审核」把数字改回去；改不动就作废"))
+                      "下面会点名叫出哪几条，在本页最底下那张卡片里把数字改回去；改不动就作废"))
         _rows.append(("主语谓语搭得上", f"{_h['type_rate'] * 100:.1f}%",
                       _grade(_h["type_rate"], 0.95, 0.85), "95%",
                       "主语和宾语该不该出现在这个关系里（「封山育林」不能「分布于」某地）",
                       "类型串了，图谱连出来的线就是错的，别人一查就发现",
-                      "下面点名叫出串了的几条，去「图谱审核」改关系或改宾语；改不动就作废"))
+                      "下面点名叫出串了的几条，在本页最底下那张卡片里改关系或改宾语；改不动就作废"))
         _rows.append(("每条都盖了等级章", f"{_h['level_rate'] * 100:.1f}%",
                       _grade(_h["level_rate"], 0.98, 0.80), "98%",
                       "每条都有「很稳／含糊／废」里的一个，没有空着的",
@@ -2104,13 +2100,13 @@ else:
                           _grade(_c["precision"], 0.80, 0.60), "80%",
                           "主模型抽出来的结论里，另一个模型不看答案也抽到的比例",
                           "比例低＝主模型贪多，把普通描述也当结论，图谱里多出假边",
-                          "下面列出「只有主模型读到」的条目，去「图谱审核」核一遍、不成立的作废；"
+                          "下面列出「只有主模型读到」的条目，在本页卡片上直接核对、不成立的作废；"
                           "整批重抽在「文献管理」勾上“连抽过的也重新抽一遍”再跑"))
             _rows.append(("该读的没漏", f"{_c['recall'] * 100:.1f}%",
                           _grade(_c["recall"], 0.70, 0.50), "70%",
                           "另一个模型读出来的结论里，主模型也读到的比例",
                           "比例低＝主模型漏读，图谱缺东西，问它答不上来",
-                          "下面列出「另一个模型读到、你库里没有」的条目，去「图谱审核」手工补上；"
+                          "下面列出「另一个模型读到、你库里没有」的条目，在本页最底下手工补上；"
                           "或到「文献管理」把那篇重抽一遍"))
         if _cal and _cal["n"]:
             _rows.append(("裁判判得准", f"{_cal['rate'] * 100:.0f}%（{_cal['caught']}/{_cal['n']} 道假题）",
@@ -2146,17 +2142,7 @@ else:
             [{"灯": _icon[r[2]], "查什么": r[0], "现在": r[1], "及格线": r[3]} for r in _rows],
             use_container_width=True, hide_index=True)
 
-        _probs = [r for r in _rows if r[2] != "good"]
-        if _probs:
-            st.markdown("**这几项没过，分别是什么意思、不改会怎样、怎么改：**")
-            for r in _probs:
-                st.markdown(f"{_icon[r[2]]} **{r[0]}** —— 现在 {r[1]}，及格线 {r[3]}")
-                st.caption(f"在查什么：{r[4]}")
-                st.caption(f"不改会怎样：{r[5]}")
-                st.caption(f"怎么改：{r[6]}")
-        else:
-            st.caption("全部绿灯，没有要改的地方。")
-
+        st.caption("上面这张表就是各项分数；下面列出具体哪几条不对，一条一条改。")
         # ---- 哪几条不对：一条一条摆出来，每条都能当场处理
         _doclab = {}
         _seq = {}
@@ -2195,25 +2181,30 @@ else:
         for _x in _h["bad_quote"]:
             _c0 = store.get_claim(_x["claim_id"]) or {}
             if (_c0.get("review_status") or "") in ("rejected", "expert_rejected"):
-                _prob_items.append(_brief(_c0, _x["why"], "quote", _x.get("quote", "")))
+                continue
+            _prob_items.append(_brief(_c0, _x["why"], "quote", _x.get("quote", "")))
         for _jj in (_j["judged"] if _j else []):
             if _jj["verdict"] != "不支持":
                 continue
             _c0 = store.get_claim(_jj["claim_id"]) or {}
             if (_c0.get("review_status") or "") in ("rejected", "expert_rejected"):
-                _prob_items.append(_brief(_c0, "裁判说原文不支持", "judge"))
+                continue
+            _prob_items.append(_brief(_c0, "裁判说原文不支持", "judge"))
         for _x in _h["bad_num"]:
             _c0 = store.get_claim(_x["claim_id"]) or {}
             if (_c0.get("review_status") or "") in ("rejected", "expert_rejected"):
-                _prob_items.append(_brief(_c0, _x["why"], "num", _x.get("quote", "")))
+                continue
+            _prob_items.append(_brief(_c0, _x["why"], "num", _x.get("quote", "")))
         for _x in _h["bad_type"]:
             _c0 = store.get_claim(_x["claim_id"]) or {}
             if (_c0.get("review_status") or "") in ("rejected", "expert_rejected"):
-                _prob_items.append(_brief(_c0, _x["why"], "type"))
+                continue
+            _prob_items.append(_brief(_c0, _x["why"], "type"))
         for _x in _h["bad_level"]:
             _c0 = store.get_claim(_x["claim_id"]) or {}
             if (_c0.get("review_status") or "") in ("rejected", "expert_rejected"):
-                _prob_items.append(_brief(_c0, _x["why"], "level"))
+                continue
+            _prob_items.append(_brief(_c0, _x["why"], "level"))
 
         _seen = {}
         for x in _prob_items:
@@ -2297,101 +2288,104 @@ else:
         elif _h["n_claim"]:
             st.success("没有一条不对：原话全对得上、数字没被改、主谓搭得上、等级都盖了章。")
 
-        # ---- 换模型重读的两项：差在具体哪几条，也给出来
-        if _c and (_c.get("only_main") or _c.get("only_second")):
-            st.markdown("## 换模型重读：两边对不上的具体条目")
-            st.info("**为什么这里没有「一键整改」**：这些条目不是机器能判对错的，是两个模型读法不同。"
-                    "谁对要看原文——你点「看这段原文」扫一眼，站不住的当场作废。\n\n"
-                    "**作废 ≠ 删除**：文献、原文一个字都不删；只是把这条标成「不成立」，"
-                    "它从此不进图谱、不进统计、不进报告。反悔也简单——到「图谱审核」点一下「确认」就回来了。")
-            for _tt, _kk, _tip in [
-                ("只有主模型读到，另一个模型没读到", "only_main", "多半是抽多了：核对原文，站不住就作废。"),
-                ("另一个模型读到，你库里还没有", "only_second", "这是漏的：核对原文后，到「图谱审核」手工补上，或重抽这一篇。")]:
-                _sub2 = _c.get(_kk) or []
-                if not _sub2:
-                    continue
-                st.markdown(f"**{_tt}：{len(_sub2)} 条**　{_tip}")
-                for _n2, x in enumerate(_sub2[:8], 1):
-                    with st.container(border=True):
-                        _wd = (x.get("doc") or "找不到出处") + (f"　·　第 {x['seq']} 段" if x.get("seq") else "")
-                        st.markdown(f"**{_n2}. {x['line']}**")
-                        st.caption(f"出自：{_wd}")
-                        _q1, _q2 = st.columns([0.3, 0.7])
-                        with _q1:
-                            if _kk == "only_main" and x.get("claim_id"):
-                                if st.button("作废这条", key=f"cm_{x['claim_id']}", use_container_width=True):
-                                    store.set_claim_status(x["claim_id"], "expert_rejected", "体检：换模型重读时另一边没读到")
-                                    _ne = pipeline.rebuild_edges(store)
-                                    flush_store()
-                                    _c["only_main"] = [y for y in _c["only_main"] if y.get("claim_id") != x["claim_id"]]
-                                    _c["main_n"] = max(0, _c.get("main_n", 1) - 1)
-                                    _c["precision"] = _c["both"] / _c["main_n"] if _c["main_n"] else 0.0
-                                    _r["cross"] = _c
-                                    _r["hard"] = audit.hard_audit(store)
-                                    st.session_state["health"] = _r
-                                    st.session_state["health_msg"] = (
-                                        f"作废了这条：{x['line']}（不是删除，文献和原文都在）。"
-                                        f"图谱已重建，现在 {_ne} 条边；想反悔去「图谱审核」点「确认」就能恢复。")
-                                    st.rerun()
-                            elif _kk == "only_second":
-                                st.markdown("[去「图谱审核」补这条](?p=%E5%9B%BE%E8%B0%B1%E5%AE%A1%E6%A0%B8)")
-                        with _q2:
-                            if x.get("chunk_id"):
-                                with st.popover("看这段原文"):
-                                    _pp = cite.passage(store, x["chunk_id"], None, None, "")
-                                    st.caption("这是这段原文的开头，对照着看它到底说没说：")
-                                    st.markdown(f"……{_pp['before'][:900]}……")
-                if len(_sub2) > 8:
-                    st.caption(f"还有 {len(_sub2) - 8} 条没列出，分别是第 9 条往后，可到「图谱审核」按文献翻。")
+        with st.expander("换模型重读：两边对不上的条目（机器判不了，需你看原文）",
+                       expanded=False):
+            # ---- 换模型重读的两项：差在具体哪几条，也给出来
+            if _c and (_c.get("only_main") or _c.get("only_second")):
+                st.markdown("## 换模型重读：两边对不上的具体条目")
+                st.info("**为什么这里没有「一键整改」**：这些条目不是机器能判对错的，是两个模型读法不同。"
+                        "谁对要看原文——你点「看这段原文」扫一眼，站不住的当场作废。\n\n"
+                        "**作废 ≠ 删除**：文献、原文一个字都不删；只是把这条标成「不成立」，"
+                        "它从此不进图谱、不进统计、不进报告。反悔也简单——在本页最底下点一下「确认」就回来了。")
+                for _tt, _kk, _tip in [
+                    ("只有主模型读到，另一个模型没读到", "only_main", "多半是抽多了：核对原文，站不住就作废。"),
+                    ("另一个模型读到，你库里还没有", "only_second", "这是漏的：核对原文后，到「图谱审核」手工补上，或重抽这一篇。")]:
+                    _sub2 = _c.get(_kk) or []
+                    if not _sub2:
+                        continue
+                    st.markdown(f"**{_tt}：{len(_sub2)} 条**　{_tip}")
+                    for _n2, x in enumerate(_sub2[:8], 1):
+                        with st.container(border=True):
+                            _wd = (x.get("doc") or "找不到出处") + (f"　·　第 {x['seq']} 段" if x.get("seq") else "")
+                            st.markdown(f"**{_n2}. {x['line']}**")
+                            st.caption(f"出自：{_wd}")
+                            _q1, _q2 = st.columns([0.3, 0.7])
+                            with _q1:
+                                if _kk == "only_main" and x.get("claim_id"):
+                                    if st.button("作废这条", key=f"cm_{x['claim_id']}", use_container_width=True):
+                                        store.set_claim_status(x["claim_id"], "expert_rejected", "体检：换模型重读时另一边没读到")
+                                        _ne = pipeline.rebuild_edges(store)
+                                        flush_store()
+                                        _c["only_main"] = [y for y in _c["only_main"] if y.get("claim_id") != x["claim_id"]]
+                                        _c["main_n"] = max(0, _c.get("main_n", 1) - 1)
+                                        _c["precision"] = _c["both"] / _c["main_n"] if _c["main_n"] else 0.0
+                                        _r["cross"] = _c
+                                        _r["hard"] = audit.hard_audit(store)
+                                        st.session_state["health"] = _r
+                                        st.session_state["health_msg"] = (
+                                            f"作废了这条：{x['line']}（不是删除，文献和原文都在）。"
+                                            f"图谱已重建，现在 {_ne} 条边；想反悔在本页最底下点「确认」就能恢复。")
+                                        st.rerun()
+                                elif _kk == "only_second":
+                                    st.caption("补这条：拉到本页最底下的「全部待确认证据」，按文献找到它手工加。")
+                            with _q2:
+                                if x.get("chunk_id"):
+                                    with st.popover("看这段原文"):
+                                        _pp = cite.passage(store, x["chunk_id"], None, None, "")
+                                        st.caption("这是这段原文的开头，对照着看它到底说没说：")
+                                        st.markdown(f"……{_pp['before'][:900]}……")
+                    if len(_sub2) > 8:
+                        st.caption(f"还有 {len(_sub2) - 8} 条没列出，分别是第 9 条往后，可拉到本页最底下按文献翻。")
 
-        # ---- 一键整改：只做机器能确定的事
-        _ids_q = [x["claim_id"] for x in _h["bad_quote"] if x["why"] == "引用在原文里搜不到"]
-        _ids_l = [x["claim_id"] for x in _h["bad_level"]]
-        _ids_j = [j["claim_id"] for j in (_j["judged"] if _j else []) if j["verdict"] == "不支持"]
-        _n_auto = len(_ids_q) + len(_ids_l) + len(set(_ids_j))
-        if _n_auto:
-            _acts = []
-            if _ids_q:
-                _acts.append(f"- 作废 **{len(_ids_q)} 条**：原话在原文里搜不到，等于编的")
-            if _ids_l:
-                _acts.append(f"- 补 **{len(_ids_l)} 条**：等级空着，统一补成「含糊」，只补不改结论")
-            if set(_ids_j):
-                _acts.append(f"- 作废 **{len(set(_ids_j))} 条**：裁判判「原文不支持」，等于把原文读反了")
-            st.markdown("**一键整改**：下面这些是机器百分之百能确定的，不用你判断——")
-            st.markdown("\n".join(_acts))
-            st.caption("注意：作废会让图谱少几条边，这是正常的——宁可少，不要假。")
-            if st.button(f"就改这 {_n_auto} 处", key="health_fix", type="primary"):
-                for cid in _ids_q:
-                    store.set_claim_status(cid, "expert_rejected", "体检：引用在原文中搜不到")
-                for cid in _ids_l:
-                    store.update_claim(cid, evidence_level="L2")
-                for cid in set(_ids_j):
-                    store.set_claim_status(cid, "expert_rejected", "体检：裁判判原文不支持")
-                _ne = pipeline.rebuild_edges(store)
-                flush_store()
-                _done = len(set(_ids_j))
-                if _j:
-                    _j["judged"] = [x for x in _j["judged"] if x["claim_id"] not in set(_ids_j)]
-                    _j["bad"] = max(0, _j["bad"] - _done)
-                    _j["n"] = max(0, _j["n"] - _done)
-                    _r["judge"] = _j
-                _r["hard"] = audit.hard_audit(store)
-                st.session_state["health"] = _r
-                st.session_state["health_msg"] = (
-                    f"改完了 {_n_auto} 处（作废 {len(_ids_q)} 条编的、补 {len(_ids_l)} 条等级、"
-                    f"作废 {_done} 条读反的）。上面这些条目已经从清单里消失了；"
-                    f"图谱已按剩下的证据重建，现在 {_ne} 条边。"
-                    "要重算换模型重读那几项，再点一次「开始体检」。")
-                st.rerun()
-        else:
-            st.caption("没有能自动改的项（原话都对得上、等级都填了）。")
+        with st.expander("懒得一条条点？按类型一次改完", expanded=False):
+            # ---- 一键整改：只做机器能确定的事
+            _ids_q = [x["claim_id"] for x in _h["bad_quote"] if x["why"] == "引用在原文里搜不到"]
+            _ids_l = [x["claim_id"] for x in _h["bad_level"]]
+            _ids_j = [j["claim_id"] for j in (_j["judged"] if _j else []) if j["verdict"] == "不支持"]
+            _n_auto = len(_ids_q) + len(_ids_l) + len(set(_ids_j))
+            if _n_auto:
+                _acts = []
+                if _ids_q:
+                    _acts.append(f"- 作废 **{len(_ids_q)} 条**：原话在原文里搜不到，等于编的")
+                if _ids_l:
+                    _acts.append(f"- 补 **{len(_ids_l)} 条**：等级空着，统一补成「含糊」，只补不改结论")
+                if set(_ids_j):
+                    _acts.append(f"- 作废 **{len(set(_ids_j))} 条**：裁判判「原文不支持」，等于把原文读反了")
+                st.markdown("**一键整改**：下面这些是机器百分之百能确定的，不用你判断——")
+                st.markdown("\n".join(_acts))
+                st.caption("注意：作废会让图谱少几条边，这是正常的——宁可少，不要假。")
+                if st.button(f"就改这 {_n_auto} 处", key="health_fix", type="primary"):
+                    for cid in _ids_q:
+                        store.set_claim_status(cid, "expert_rejected", "体检：引用在原文中搜不到")
+                    for cid in _ids_l:
+                        store.update_claim(cid, evidence_level="L2")
+                    for cid in set(_ids_j):
+                        store.set_claim_status(cid, "expert_rejected", "体检：裁判判原文不支持")
+                    _ne = pipeline.rebuild_edges(store)
+                    flush_store()
+                    _done = len(set(_ids_j))
+                    if _j:
+                        _j["judged"] = [x for x in _j["judged"] if x["claim_id"] not in set(_ids_j)]
+                        _j["bad"] = max(0, _j["bad"] - _done)
+                        _j["n"] = max(0, _j["n"] - _done)
+                        _r["judge"] = _j
+                    _r["hard"] = audit.hard_audit(store)
+                    st.session_state["health"] = _r
+                    st.session_state["health_msg"] = (
+                        f"改完了 {_n_auto} 处（作废 {len(_ids_q)} 条编的、补 {len(_ids_l)} 条等级、"
+                        f"作废 {_done} 条读反的）。上面这些条目已经从清单里消失了；"
+                        f"图谱已按剩下的证据重建，现在 {_ne} 条边。"
+                        "要重算换模型重读那几项，再点一次「开始体检」。")
+                    st.rerun()
+            else:
+                st.caption("没有能自动改的项（原话都对得上、等级都填了）。")
 
-        _manual = [r for r in _rows if r[2] != "good" and r[0] in
-                   ("换模型重读也读到", "该读的没漏", "裁判判得准", "数字没被改", "主语谓语搭得上")]
-        if _manual:
-            st.markdown("**这几项机器不能一键改，按下面的字去点：**")
-            for r in _manual:
-                st.caption(f"{_icon[r[2]]} {r[0]}　→　{r[6]}")
+            _manual = [r for r in _rows if r[2] != "good" and r[0] in
+                       ("换模型重读也读到", "该读的没漏", "裁判判得准", "数字没被改", "主语谓语搭得上")]
+            if _manual:
+                st.markdown("**这几项机器不能一键改，按下面的字去点：**")
+                for r in _manual:
+                    st.caption(f"{_icon[r[2]]} {r[0]}　→　{r[6]}")
 
         with st.expander("为什么查这六项（答辩可以直接照这段讲）"):
             st.markdown(
@@ -2404,6 +2398,12 @@ else:
                 "**为什么报区间不报一个数**：抽十几条估出来的比例本身带误差；只报 56% 会让人以为精确到个位。\n\n"
                 "**整套一共几道关**：论文真不真（Crossref、OpenAlex 双查）→ 原话在不在原文（逐字搜）→ "
                 "关系合不合本体（类型检查）→ 换模型读是否一致 → 裁判判原文是否支持 → 决策时再加“该不该花钱”的规则。")
+
+    st.divider()
+    with st.expander("全部待确认证据：确认 / 作废 / 改值（原来「图谱审核」那页，也搬到这里了）",
+                     expanded=False):
+        st.caption("体检管的是“整张图靠不靠得住”；这里管的是“一条条证据要不要收进图谱”。同一页，不用来回跳。")
+        _render_audit()
 
 # ---------------------------------------------------------------- 收尾：英文自动中文
 zh_flush()

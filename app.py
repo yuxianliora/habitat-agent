@@ -1764,7 +1764,7 @@ elif page == "问图谱":
             hist.append({"kind": "msg", "text": f"出报告时出错：{type(ex).__name__}: {ex}"})
 
     # 不会拖拽也行：点按钮选文件，选完直接出报告
-    _up = st.file_uploader("监测数据表：拖进下面的输入框，或点这里选文件（选完直接出报告）",
+    _up = st.file_uploader("⬆ 点这里上传监测数据表（CSV）：选完自动出报告，不用再按回车",
                            type=["csv"], key="qa_up", disabled=not MODEL_OK)
     if _up is not None:
         _sig = f"{_up.name}:{_up.size}"
@@ -1907,7 +1907,7 @@ elif page == "问图谱":
                        key="qa_prop_w")
 
     try:
-        inp = st.chat_input("问一句，或把监测数据 CSV 拖进来",
+        inp = st.chat_input("问一句；要传数据表，点上面的「Upload」或把 CSV 拖到这里",
                             accept_file=True, file_type=["csv"],
                             disabled=not MODEL_OK)
     except TypeError:

@@ -179,6 +179,28 @@ def render(store) -> None:
                                use_container_width=True, key=f"find_doi_{_X['doc_id']}")
             st.caption("如果这篇其实有合法免费版，回到上面那篇卡片点「让本站去抓免费全文」，抓到会自动补进库。")
 
+            # ---- 校园通道：不代填密码、不代过认证，只把人送到正确入口
+            st.divider()
+            st.markdown("**这篇要付费/要机构权限？走校园通道，两步。**")
+            st.caption("本站不保存账号、也不代填密码——认证只能在学校的页面上由你本人完成。"
+                       "这里只负责把你送到正确的入口；登录一次后浏览器会记着，再回来点上面的链接就是有权限的全文。")
+            _PASS = {
+                "WebVPN（浏览器版，最省事，不用装插件）": "https://webvpn.hainanu.edu.cn/",
+                "CARSI 联邦认证门户（选「海南大学」再选库）": "https://ds.carsi.edu.cn/ds/index.html",
+                "图书馆远程访问系统（账号=学号，密码=借书密码）": "http://res.lib.hainanu.edu.cn/",
+                "图书馆数据库导航（先挑库再进）": "https://lib.hainanu.edu.cn/",
+            }
+            _sel = st.radio("选你习惯的那条通道", list(_PASS), key="campus_pass")
+            st.link_button(f"① 打开「{_sel}」，用统一身份账号登录", _PASS[_sel],
+                           use_container_width=True, key="campus_login")
+            st.caption("② 登录成功后：走 CARSI 的，在出版社页面点「Sign in via your institution / 机构登录」→ 搜 "
+                       "Hainan University → 跳回学校登录 → 自动落回全文页；"
+                       "走 WebVPN 或图书馆远程访问系统的，在通道里的资源列表选中这个库再进（这类通道是地址重写型，"
+                       "直接开出版社网址不算走通道，本页链接只用来认题名）。")
+            st.caption("拿到 PDF 后拖回「二、上传我自己的 PDF」，系统自动认成这一篇、只补正文，不用手填任何信息。")
+            st.caption("⚠️ 学校旧的统一认证跳转（authserver.hainanu.edu.cn）已经 404 作废，别从那儿进；"
+                       "直接从上面四个入口之一是唯一还通的路。")
+
             _doi_docs = [x for x in _miss if (x.get("doi") or "").strip()]
             if _doi_docs:
                 st.divider()

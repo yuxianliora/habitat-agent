@@ -179,6 +179,57 @@ def render(store) -> None:
                                use_container_width=True, key=f"find_doi_{_X['doc_id']}")
             st.caption("如果这篇其实有合法免费版，回到上面那篇卡片点「让本站去抓免费全文」，抓到会自动补进库。")
 
+            _doi_docs = [x for x in _miss if (x.get("doi") or "").strip()]
+            if _doi_docs:
+                st.divider()
+                _bm = st.session_state.pop("lit_grab_all_msg", "")
+                if _bm:
+                    (st.success if _bm[0] == "ok" else st.warning)(_bm[1])
+                if st.button(f"⚡ 一键抓这 {len(_doi_docs)} 篇的免费全文（站内完成，不用跳出去）",
+                             key="lit_grab_all", use_container_width=True,
+                             help="逐篇问 Unpaywall 和开放获取库有没有合法免费版；有就下载存进库，"
+                                  "没有就留给你，用下面的搜索入口或学校 VPN 下一次、拖回来上传。"):
+                    _bar = st.progress(0.0, text="准备开始……")
+                    _ok, _fails, _n = 0, [], len(_doi_docs)
+                    for _i, _x in enumerate(_doi_docs, 1):
+                        _d = _x["doc_id"]
+                        _dx = (_x.get("doi") or "").strip()
+                        try:
+                            _data, _used, _err = docget.grab_for(_dx)
+                        except Exception as _ex:  # noqa: BLE001
+                            _data, _used, _err = None, "", f"{type(_ex).__name__}: {_ex}"
+                        if _data:
+                            _suf = ".pdf" if _data[:4] == b"%PDF" else ".txt"
+                            _dst = config.DOC_DIR / f"{_d}{_suf}"
+                            _dst.write_bytes(_data)
+                            store.upsert_literature({
+                                "doc_id": _d,
+                                "title": _x.get("title") or _d,
+                                "doi": _dx, "year": _x.get("year") or 0,
+                                "source": _x.get("source") or "auto_download",
+                                "verify_status": _x.get("verify_status") or "verified",
+                                "verify_reason": _x.get("verify_reason") or "正文由本站自动抓取",
+                                "path": str(_dst),
+                                "file_hash": verify.file_sha256(_dst),
+                                "title_sim": _x.get("title_sim") or 0,
+                            })
+                            _ok += 1
+                        else:
+                            _nm = (_x.get("title_zh") or _x.get("title") or _d)[:36]
+                            _fails.append(f"{_nm}：{(_err or '没有免费版')[:60]}")
+                        _bar.progress(_i / _n, text=f"已查 {_i}/{_n} 篇，抓到 {_ok} 篇")
+                    _bar.empty()
+                    _save_back(store)
+                    _txt = f"抓到 {_ok} 篇，已存进库，去「五、运行抽取流水线」就能抽证据。"
+                    if _fails:
+                        _txt += (f" 另外 {len(_fails)} 篇没有合法免费版（出版社要订阅，机器下不了）。"
+                                 "这些用下面的搜索入口，校园网或 VPN 下好 PDF，"
+                                 "拖回「二、上传我自己的 PDF」会自动认成同一篇、只补正文。\n\n- "
+                                 + "\n- ".join(_fails[:8]))
+                    st.session_state["lit_grab_all_msg"] = ("ok" if _ok else "info", _txt)
+                    st.rerun()
+
+
     c1, c2 = st.columns([2, 3])
     kw = c1.text_input("按题目筛（留空看全部）", value="", key="lit_kw")
     only = c2.radio("只看", ["全部", "需要处理（待复核 / 缺正文 / 可疑）",

@@ -113,36 +113,14 @@ def _claim_counts(store, doc_id: str) -> tuple[int, int]:
     return len(claims), len(strong)
 
 
-def render(store) -> None:
-    lits = store.list_literature()
-    if not lits:
-        st.info("库里还没有文献。上面检索或上传之后，这里会一篇一行列出来。")
-        return
-
-    msg = st.session_state.pop("lit_msg", "")
-    if msg:
-        st.success(msg)
-
-    total = len(lits)
-    buckets: dict[str, int] = {}
-    for _x in lits:
-        _b = _bucket(_x)
-        buckets[_b] = buckets.get(_b, 0) + 1
-    n_real, n_up = buckets.get("真实文献", 0), buckets.get("人工上传", 0)
-    n_bad = buckets.get("可疑", 0)
-    parts = [f"真实文献 {n_real} 篇", f"人工上传 {n_up} 篇"]
-    for _k in ("待复核/没核实", "缺正文", "可疑"):
-        if buckets.get(_k):
-            parts.append(f"{_k} {buckets[_k]} 篇")
-    st.markdown(f"**库里共 {total} 篇**：" + "　".join(parts))
-    if n_bad:
-        st.caption(f"「可疑」{n_bad} 篇是演示用的合成文本，不能当证据，建议删掉。")
-
+def render_fulltext(store, lits) -> None:
     # ---- 找全文：固定在站内的检索台，不用学校统一认证，链接不会失效
     _miss = [x for x in lits
              if not ((x.get("path") or "") and pathlib.Path(x["path"]).exists())]
     if _miss:
-        with st.expander(f"找全文：{len(_miss)} 篇还没有正文，在这里直接去各库搜（不用学校登录，链接长期有效）"):
+        st.subheader(f"🔎 找全文：{len(_miss)} 篇还缺正文")
+        st.caption("就在这一块里解决：免费的一键抓；要权限的走校园通道；实在不行下好 PDF 拖回来自动补。")
+        with st.expander(f"展开检索台（{len(_miss)} 篇待补，点开就是我）", expanded=True):
             st.caption("这些链接只带题名或论文编号，不带登录令牌，所以不会像学校统一认证（authserver 那个）那样失效。"
                        "校园网内知网、万方会直接放行；校外先连学校 VPN。下好 PDF 拖回「二、上传我自己的 PDF」。")
             _labels = {}
@@ -251,6 +229,33 @@ def render(store) -> None:
                     st.session_state["lit_grab_all_msg"] = ("ok" if _ok else "info", _txt)
                     st.rerun()
 
+
+
+
+def render(store) -> None:
+    lits = store.list_literature()
+    if not lits:
+        st.info("库里还没有文献。上面检索或上传之后，这里会一篇一行列出来。")
+        return
+
+    msg = st.session_state.pop("lit_msg", "")
+    if msg:
+        st.success(msg)
+
+    total = len(lits)
+    buckets: dict[str, int] = {}
+    for _x in lits:
+        _b = _bucket(_x)
+        buckets[_b] = buckets.get(_b, 0) + 1
+    n_real, n_up = buckets.get("真实文献", 0), buckets.get("人工上传", 0)
+    n_bad = buckets.get("可疑", 0)
+    parts = [f"真实文献 {n_real} 篇", f"人工上传 {n_up} 篇"]
+    for _k in ("待复核/没核实", "缺正文", "可疑"):
+        if buckets.get(_k):
+            parts.append(f"{_k} {buckets[_k]} 篇")
+    st.markdown(f"**库里共 {total} 篇**：" + "　".join(parts))
+    if n_bad:
+        st.caption(f"「可疑」{n_bad} 篇是演示用的合成文本，不能当证据，建议删掉。")
 
     c1, c2 = st.columns([2, 3])
     kw = c1.text_input("按题目筛（留空看全部）", value="", key="lit_kw")

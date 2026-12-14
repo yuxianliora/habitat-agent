@@ -754,58 +754,55 @@ if page == "文献管理":
     if st.session_state.get("seed_error"):
         st.warning(f"启动时自动灌演示数据失败：{st.session_state['seed_error']}")
     if store.stats()["literature"] == 0:
-        st.info("库里还是空的。可以先灌一份内置演示数据，把整条流程走通，再换成真实文献。")
-        if st.button("灌入演示数据（1 篇合成文本 + 3 个斑块监测记录）", type="primary"):
-            with st.spinner("正在解析、抽三元组、建边……"):
-                seed_demo(store)
-            st.session_state.pop("seed_error", None)
-            st.rerun()
+        st.info("库里还是空的：先在下面搜一轮，或者直接拖 PDF 进来。")
 
-    st.subheader("一、检索文献")
-    st.markdown("**这个功能能搜到哪些地方（先看这五行，就这么多）**")
-    st.markdown(
-        "- **英文期刊（已接通 4 个）** → OpenAlex（学术目录，约三亿条，微软学术关停后接手的那个）、"
-        "Europe PMC（欧洲生命科学库，长臂猿这类论文多）、Semantic Scholar（艾伦研究所，带一句机器摘要）、"
-        "Crossref（只管核对论文编号真不真）。\n"
-        "- **免费全文检测（已接通）** → Unpaywall。拿编号去问“这篇有没有合法的免费版”，"
-        "有就直接给你下载链接，标🟢。\n"
-        "- **中文免费期刊（已接通）** → DOAJ（doaj.org，只收完全免费的刊，含《野生动物学报》），"
-        "点开就能下 PDF。\n"
-        "- **中文付费库与两大索引（只有入口，没有接口）** → 知网、万方、维普、百度学术、"
-        "Web of Science、Scopus。系统进不去，只能把搜索页替你拼好，按钮在下面，要学校账号或校园网。\n"
-        "- **你手里的 PDF** → 拖到「二、上传我自己的 PDF」，一次全入库，再跑流水线变证据。")
-
-    q = st.text_input("检索主题（中文、英文都能填）",
-                      value="Hainan gibbon habitat restoration", key="search_q")
-    import urllib.parse as _up
-    kw = _up.quote((q or "").strip())
-    st.caption("需要学校权限的入口——改上面的关键词，按钮会跟着变（WoS 和 Scopus 只能进首页后自己再粘关键词）")
-    b1, b2, b3, b4 = st.columns(4)
-    b1.link_button("百度学术", f"https://xueshu.baidu.com/s?wd={kw}", use_container_width=True)
-    b2.link_button("中国知网", f"https://kns.cnki.net/kns8s/defaultresult/index?kw={kw}",
-                   use_container_width=True)
-    b3.link_button("万方", f"https://s.wanfangdata.com.cn/paper?q={kw}", use_container_width=True)
-    b4.link_button("维普", f"https://qikan.cqvip.com/Qikan/Search/Index?key={kw}",
-                   use_container_width=True)
-    b5, b6, _, _ = st.columns(4)
-    b5.link_button("Web of Science", "https://www.webofscience.com/wos/woscc/basic-search",
-                   use_container_width=True)
-    b6.link_button("Scopus", "https://www.scopus.com/search/form.uri?display=basic",
-                   use_container_width=True)
+    st.subheader("一、搜文献（最常用，先从这里开始）")
+    st.markdown("**一个框，英文期刊库 + 中文免费刊一起搜**：搜到的给你链接，能免费下的当场入库。")
 
     with st.form("auto_search"):
-        mode = st.radio("我要", ["给我链接清单（我自己下 PDF）", "直接入库（系统能下的自动下）"],
-                        horizontal=True)
-        lim = st.slider("要几条", 2, 10, 5)
-        with st.expander("高级选项（不勾也行）"):
+        q = st.text_input(
+            "搜什么（中文、英文都能填）",
+            value="Hainan gibbon habitat restoration",
+            key="search_q",
+            placeholder="例：Hainan gibbon habitat restoration　/　海南长臂猿 栖息地 恢复",
+        )
+        r1, r2, r3 = st.columns([2, 1, 1])
+        mode = r1.selectbox("搜完给我",
+                            ["给我链接清单（我自己下 PDF）", "直接入库（能下的自动下）"])
+        lim = r2.slider("要几条", 2, 10, 5)
+        zh_t = r3.checkbox("题目翻成中文", value=True)
+        with st.expander("更多设置（不点也行）"):
             fy = st.number_input("起始年份（0 不限）", 0, 2100, 0, step=1)
             oj = st.checkbox("只取正式期刊论文（排除预印本、会议摘要、学位论文）", value=True)
             sc = st.checkbox("按被引次数从高到低取（先要学界认可度高的）", value=False)
-            zh_t = st.checkbox("把英文题目翻成中文（约一次模型调用，一两分钱）", value=True)
-            dl = st.checkbox("入库时尝试下载开放获取全文", value=True)
-        cA, cB = st.columns([1, 1])
-        go = cA.form_submit_button("开始", type="primary", use_container_width=True)
-        nxt = cB.form_submit_button("换一批（同关键词往后翻）", use_container_width=True)
+            dl = st.checkbox("直接入库时尝试下载开放获取全文", value=True)
+        a1, a2 = st.columns([1, 1])
+        go = a1.form_submit_button("🔍 开始搜", type="primary", use_container_width=True)
+        nxt = a2.form_submit_button("换一批（同一个词往后翻）", use_container_width=True)
+
+    with st.expander("这里到底能搜哪些库（就看这一处，就这么多）"):
+        st.markdown(
+            "- **英文期刊（已接通 3 个）** → OpenAlex（约三亿条）、Europe PMC（生命科学，长臂猿论文多）、"
+            "Semantic Scholar（带一句机器摘要）；Crossref 只用来核对论文编号真不真。\n"
+            "- **免费全文检测** → Unpaywall：拿编号问“这篇有没有合法的免费版”。\n"
+            "- **中文免费期刊** → DOAJ（只收完全免费的刊，含《野生动物学报》），点开直接下 PDF。\n"
+            "- **知网、万方、维普、百度学术、Web of Science、Scopus**：这些系统没有接口，"
+            "只能把搜索页替你拼好，要学校账号或校园网——按钮在下面这行。")
+        import urllib.parse as _up
+        kw = _up.quote((q or "").strip())
+        b1, b2, b3, b4 = st.columns(4)
+        b1.link_button("百度学术", f"https://xueshu.baidu.com/s?wd={kw}", use_container_width=True)
+        b2.link_button("中国知网", f"https://kns.cnki.net/kns8s/defaultresult/index?kw={kw}",
+                       use_container_width=True)
+        b3.link_button("万方", f"https://s.wanfangdata.com.cn/paper?q={kw}", use_container_width=True)
+        b4.link_button("维普", f"https://qikan.cqvip.com/Qikan/Search/Index?key={kw}",
+                       use_container_width=True)
+        b5, b6, _, _ = st.columns(4)
+        b5.link_button("Web of Science", "https://www.webofscience.com/wos/woscc/basic-search",
+                       use_container_width=True)
+        b6.link_button("Scopus", "https://www.scopus.com/search/form.uri?display=basic",
+                       use_container_width=True)
+        st.caption("改上面的关键词，这些按钮会跟着变；WoS 和 Scopus 只能进首页后自己再粘关键词。")
 
     if q != st.session_state.get("link_q"):
         st.session_state["link_q"] = q
@@ -1051,6 +1048,9 @@ if page == "文献管理":
                     st.caption(f"　{tail}")
 
     st.divider()
+    st.divider()
+    lit_view.render_fulltext(store, store.list_literature())
+
     st.subheader("二、上传我自己的 PDF（可一次拖一堆）")
     st.caption("学校图书馆有权限的论文，你自己点开下载成 PDF，全选拖进来，一次就能全入库；"
                "重复的文件自动跳过。入库后到下面「五、运行抽取流水线」跑一遍，证据才进图。")

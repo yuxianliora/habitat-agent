@@ -57,7 +57,11 @@ def _inject_style() -> None:
    linear-gradient(180deg,#FBFAF6 0%,#F7F8F3 100%);}
 .block-container{padding-top:2rem;max-width:1180px;}
 h1,h2,h3,h4{font-family:"PingFang SC","Microsoft YaHei","Source Han Sans SC",system-ui,sans-serif;}
+[data-testid="stAppViewContainer"]::before{content:"";position:fixed;top:0;left:0;right:0;height:4px;
+   background:linear-gradient(90deg,#2F7D5C 0%,#7FB069 45%,#D9B26A 100%);z-index:999;}
 h1{font-size:1.95rem!important;letter-spacing:-.01em;color:#14301F;font-weight:600;}
+h1::after{content:"";display:block;width:56px;height:3px;margin-top:10px;border-radius:2px;
+   background:linear-gradient(90deg,#2F7D5C,#8FBF6E);}
 h2{font-size:1.28rem!important;margin-top:1.9rem!important;color:#173A27;}
 h3{font-size:1.1rem!important;color:#173A27;background:linear-gradient(90deg,var(--accent-soft),rgba(237,244,238,0));
    border-left:4px solid var(--accent);border-radius:0 10px 10px 0;padding:7px 12px;margin-top:1.5rem!important;}

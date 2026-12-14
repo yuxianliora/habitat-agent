@@ -138,6 +138,47 @@ def render(store) -> None:
     if n_bad:
         st.caption(f"「可疑」{n_bad} 篇是演示用的合成文本，不能当证据，建议删掉。")
 
+    # ---- 找全文：固定在站内的检索台，不用学校统一认证，链接不会失效
+    _miss = [x for x in lits
+             if not ((x.get("path") or "") and pathlib.Path(x["path"]).exists())]
+    if _miss:
+        with st.expander(f"找全文：{len(_miss)} 篇还没有正文，在这里直接去各库搜（不用学校登录，链接长期有效）"):
+            st.caption("这些链接只带题名或论文编号，不带登录令牌，所以不会像学校统一认证（authserver 那个）那样失效。"
+                       "校园网内知网、万方会直接放行；校外先连学校 VPN。下好 PDF 拖回「二、上传我自己的 PDF」。")
+            _labels = {}
+            for _x in _miss:
+                _nm = (_x.get("title_zh") or _x.get("title") or _x["doc_id"])[:60]
+                _labels[f"{_nm}　｜　{(_x.get('doi') or '无编号')}"] = _x
+            _pick = st.selectbox("选一篇", list(_labels), key="lit_find_pick")
+            _X = _labels.get(_pick) or _miss[0]
+            _t = (_X.get("title_zh") or _X.get("title") or "").strip()
+            _en = (_X.get("title") or "").strip()
+            _doi = (_X.get("doi") or "").strip()
+            st.markdown(f"**题名**：{_t or _en or '（没有题名）'}")
+            if _en and _en != _t:
+                st.caption(_en)
+            if _doi:
+                st.markdown(f"**论文编号（DOI）**：`{_doi}`")
+            st.caption("点哪个都是搜索页，打开后按题名认准，别下错。")
+            _qt = urllib.parse.quote(_t or _en or _doi)
+            _qd = urllib.parse.quote(_doi or _t or _en)
+            k1, k2, k3, k4 = st.columns(4)
+            k1.link_button("知网", "https://kns.cnki.net/kns8s/defaultresult/index?kw=" + _qt,
+                           use_container_width=True, key=f"find_cnki_{_X['doc_id']}")
+            k2.link_button("万方", "https://s.wanfangdata.com.cn/paper?q=" + _qt,
+                           use_container_width=True, key=f"find_wf_{_X['doc_id']}")
+            k3.link_button("百度学术", "https://xueshu.baidu.com/s?wd=" + _qd,
+                           use_container_width=True, key=f"find_bd_{_X['doc_id']}")
+            k4.link_button("谷歌学术", "https://scholar.google.com/scholar?q=" + _qd,
+                           use_container_width=True, key=f"find_gs_{_X['doc_id']}")
+            k5, k6, _, _ = st.columns(4)
+            k5.link_button("PMC 免费库", "https://pmc.ncbi.nlm.nih.gov/?term=" + _qd,
+                           use_container_width=True, key=f"find_pmc_{_X['doc_id']}")
+            if _doi:
+                k6.link_button("出版社页面（DOI）", "https://doi.org/" + _doi,
+                               use_container_width=True, key=f"find_doi_{_X['doc_id']}")
+            st.caption("如果这篇其实有合法免费版，回到上面那篇卡片点「让本站去抓免费全文」，抓到会自动补进库。")
+
     c1, c2 = st.columns([2, 3])
     kw = c1.text_input("按题目筛（留空看全部）", value="", key="lit_kw")
     only = c2.radio("只看", ["全部", "需要处理（待复核 / 缺正文 / 可疑）",

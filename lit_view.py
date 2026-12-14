@@ -256,6 +256,8 @@ def render(store) -> None:
     st.markdown(f"**库里共 {total} 篇**：" + "　".join(parts))
     if n_bad:
         st.caption(f"「可疑」{n_bad} 篇是演示用的合成文本，不能当证据，建议删掉。")
+    st.caption("状态一句话：**待复核**=身份没查清（真论文，但没核实过）　**可疑**=内容来路不正（机器编的样例）　"
+               "**缺正文**=真论文、核实了，但没有 PDF 进库")
     with st.expander("「待复核」和「可疑」到底差在哪（点开，10 秒看完）"):
         st.markdown(
             "| | **待复核 / 没核实** | **可疑** |\n"

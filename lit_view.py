@@ -256,6 +256,18 @@ def render(store) -> None:
     st.markdown(f"**库里共 {total} 篇**：" + "　".join(parts))
     if n_bad:
         st.caption(f"「可疑」{n_bad} 篇是演示用的合成文本，不能当证据，建议删掉。")
+    with st.expander("「待复核」和「可疑」到底差在哪（点开，10 秒看完）"):
+        st.markdown(
+            "| | **待复核 / 没核实** | **可疑** |\n"
+            "|---|---|---|\n"
+            "| 是什么 | 文献本身是真论文（有编号、期刊、年份或 PDF），只是**没能自动核实身份** | 内容**不是真论文**，是机器编的演示样例 |\n"
+            "| 怎么判成这类 | 正文在，但状态是「可疑记录（标题和库里差得多）」「没校验过」「当时没连上数据库」 | 标题里带“合成文本”“演示合成”“示例文本”“synthetic”“虚构” |\n"
+            "| 能不能留 | 能留：核实过了就能进图谱、抽证据 | 不能留：会污染图谱、统计和报告 |\n"
+            "| 怎么办 | 点卡片上的「当时怎么判的」→「打开论文」核实，确认后重跑校验变成「真实文献」 | 直接删，不用犹豫 |")
+        st.markdown("**一句话记法**：待复核 = 身份没查清；可疑 = 内容来路不正。")
+        st.caption("还有第三类 **缺正文**：真论文、也核实了，只是没有 PDF 进库，抽不出证据——"
+                   "去上面「🔎 找全文」补正文就行，和质量无关。"
+                   "筛选里的「需要处理（待复核 / 缺正文 / 可疑）」就是这三类合起来。")
 
     c1, c2 = st.columns([2, 3])
     kw = c1.text_input("按题目筛（留空看全部）", value="", key="lit_kw")
@@ -421,6 +433,37 @@ def render(store) -> None:
                     use_container_width=True, key=f"lib_{doc_id}",
                     help="校园网内直接下；校外先连学校 VPN。若学校统一认证页报 404（authserver 那个），"
                          "别点旧入口，直接在 cnki.net 或百度学术搜题名。")
+
+            _bk = _bucket(lit)
+            if _bk == "待复核/没核实":
+                if st.button("🔁 重新核实这篇（联网问 Crossref / OpenAlex）", key=f"reverify_{doc_id}",
+                             use_container_width=True,
+                             help="拿题名和论文编号去问国际学术登记库：命中就升级成「真实文献」，"
+                                  "查不到就说明这篇的身份确实有问题。"):
+                    with st.spinner("正在联网核对题名和编号……"):
+                        try:
+                            _r = verify.verify_literature({
+                                "title": en or zh, "doi": doi,
+                                "year": lit.get("year") or 0})
+                        except Exception as _e:  # noqa: BLE001
+                            _r = {"status": "network_failed",
+                                  "reason": f"{type(_e).__name__}: {_e}", "title_sim": 0}
+                    store.upsert_literature({
+                        "doc_id": doc_id,
+                        "title": lit.get("title") or en or zh or doc_id,
+                        "doi": doi, "year": lit.get("year") or 0,
+                        "source": lit.get("source") or "unknown",
+                        "path": lit.get("path") or "",
+                        "file_hash": lit.get("file_hash") or "",
+                        "verify_status": _r.get("status"),
+                        "verify_reason": _r.get("reason"),
+                        "title_sim": _r.get("title_sim") or 0,
+                    })
+                    _save_back(store)
+                    st.session_state["lit_msg"] = (
+                        "核实完成：" + ("已升级为「真实文献」。" if _r.get("status") == "verified"
+                                        else f"结果「{_r.get('status')}」——{_r.get('reason')}"))
+                    st.rerun()
 
             _stage = st.session_state.get(f"del_stage_{doc_id}", 0)
             if _stage == 0:

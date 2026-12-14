@@ -43,7 +43,43 @@ import threading
 import traps
 import verify
 
-st.set_page_config(page_title="海南长臂猿生境修复智能体", layout="wide")
+st.set_page_config(page_title="海南长臂猿生境修复智能体", page_icon="🌿", layout="wide")
+
+
+def _inject_style() -> None:
+    """只调观感：底色、字阶、卡片边界、按钮高度。不改任何一处布局与功能。"""
+    st.markdown(
+        """
+<style>
+:root{--ink:#1F2B25;--muted:#6C7A72;--line:#E6E9E2;--card:#FFFFFF;--accent:#2F7D5C;}
+[data-testid="stAppViewContainer"]{background:#FBFAF6;}
+.block-container{padding-top:2.2rem;max-width:1180px;}
+h1{font-size:1.95rem!important;letter-spacing:-.02em;color:var(--ink);}
+h2{font-size:1.3rem!important;margin-top:1.7rem!important;padding-left:.55rem;
+   border-left:3px solid var(--accent);line-height:1.35;}
+h3{font-size:1.12rem!important;}
+h4{font-size:1rem!important;color:var(--ink);}
+p,li{color:#2A3630;}
+[data-testid="stCaptionContainer"] p{color:var(--muted);font-size:12.5px;line-height:1.6;}
+[data-testid="stMetric"]{background:var(--card);border:1px solid var(--line);
+   border-radius:14px;padding:14px 16px;box-shadow:0 1px 2px rgba(31,43,37,.04);}
+[data-testid="stMetricLabel"] p{font-size:12px;color:var(--muted);}
+[data-testid="stMetricValue"]{font-size:1.5rem;}
+.stButton>button,.stLinkButton>a{border-radius:10px;min-height:40px;font-weight:500;}
+.stButton>button[kind="primary"]{box-shadow:0 2px 8px rgba(47,125,92,.22);}
+[data-testid="stExpander"]{background:var(--card);border:1px solid var(--line);border-radius:12px;}
+div[data-testid="stVerticalBlockBorderWrapper"]{border-radius:14px;}
+[data-testid="stSidebar"]{background:#F4F6F1;border-right:1px solid var(--line);}
+[data-testid="stSidebar"] h1{font-size:1.15rem!important;}
+[data-testid="stFileUploader"] section{border:1.5px dashed #CBD6CC;border-radius:14px;background:#FCFDFB;}
+hr{border-color:var(--line);}
+</style>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+_inject_style()
 
 
 # ---------------------------------------------------------------- 流水线后台跑
@@ -748,8 +784,9 @@ def _render_audit():
 
 # ================================================================== 第一页
 if page == "文献管理":
-    st.header("文献入库与校验")
-    st.caption("这个环节解决两件事：文献是不是真的存在，以及它进来之后能不能被切块追溯。")
+    st.header("文献管理")
+    st.caption("三件事在这一页做完：**搜文献** → **补全文**（缺正文的去「找全文」）→ **抽证据**（跑一次流水线）。"
+               "下面按顺序排好了，从上往下走一遍就够。")
 
     if st.session_state.get("seed_error"):
         st.warning(f"启动时自动灌演示数据失败：{st.session_state['seed_error']}")
@@ -1731,8 +1768,9 @@ elif page == "问图谱":
     st.caption("像豆包一样聊：问一句，它只在图谱的关系和原文里找答案；也可以把监测数据表拖进来，"
                "或者直接一句大白话说清地块情况，让它出一份带依据的处置报告。")
 
-    st.markdown("**花钱提示**：问一句 = 1 次模型调用（DeepSeek，通常一两分钱）；出报告按候选措施条数算。"
-                "侧栏「哪些操作花钱？」能看到自启动以来的累计次数。")
+    with st.expander("花钱怎么算（问一句一两分钱，点开看细账）"):
+        st.markdown("问一句 = 1 次模型调用（DeepSeek，通常一两分钱）；出报告按候选措施条数算。"
+                    "侧栏「哪些操作花钱？」能看到自启动以来的累计次数。")
 
     hist = st.session_state.setdefault("qa_hist", [])
     if hist and st.button("清空对话"):

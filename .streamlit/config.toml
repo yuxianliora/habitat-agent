@@ -1,8 +1,10 @@
 [theme]
-primaryColor = "#2E7D5B"
-backgroundColor = "#FFFFFF"
-secondaryBackgroundColor = "#F4F7F3"
-textColor = "#22302A"
+base = "light"
+primaryColor = "#2F7D5C"
+backgroundColor = "#FBFAF6"
+secondaryBackgroundColor = "#F1F4EE"
+textColor = "#1F2B25"
+font = "sans serif"
 
 [server]
 enableStaticServing = true

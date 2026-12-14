@@ -294,10 +294,14 @@ def render(store) -> None:
                     help="PMC 是美国国立医学图书馆的免费全文库，不要学校权限。"
                          "打开后点文章题目，页面右上角有 PDF 按钮，人点一次就能下。")
                 j2.link_button(
-                    "🏫 用学校账号下 ↗", "https://lib.hainanu.edu.cn",
+                    "🏫 去知网/百度学术按题名找 ↗",
+                    "https://kns.cnki.net/kns8s/defaultresult/index?kw="
+                    + urllib.parse.quote((zh or en or q)[:80])
+                    if zh else
+                    "https://xueshu.baidu.com/s?wd=" + urllib.parse.quote((en or q)[:80]),
                     use_container_width=True, key=f"lib_{doc_id}",
-                    help="进海南大学图书馆资源门户，用校园网或 CARSI 登录后，"
-                         "Wiley、知网、万方、维普都能直接下，不受限。")
+                    help="校园网内直接下；校外先连学校 VPN。若学校统一认证页报 404（authserver 那个），"
+                         "别点旧入口，直接在 cnki.net 或百度学术搜题名。")
 
             _stage = st.session_state.get(f"del_stage_{doc_id}", 0)
             if _stage == 0:
